@@ -1,0 +1,136 @@
+"""The `http` upstream (design §5.3): an OpenAI-compatible server on this computer."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import os
+import socket
+from collections.abc import AsyncIterator, Mapping
+from typing import Any
+
+import httpx
+
+from lite_aicli.upstreams.base import UpstreamReply, reply_header_allowed
+from lite_aicli.upstreams.config import HttpUpstreamConfig, _url_parts
+from lite_aicli.upstreams.errors import UpstreamLost, UpstreamUnreachable
+
+_PATH = "/v1/chat/completions"
+
+
+def _is_loopback(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+class HttpUpstream:
+    """Sends the caller's bytes to the configured loopback server and streams the answer back."""
+
+    def __init__(
+        self, config: HttpUpstreamConfig, *, transport: httpx.AsyncBaseTransport | None = None
+    ) -> None:
+        self.name = config.name
+        self.models = config.models
+        self.features = config.features
+        self.max_concurrency = config.max_concurrency
+        self._config = config
+        parts = _url_parts(config.base_url, "base_url")
+        self._scheme = parts.scheme
+        self._host = parts.hostname or ""
+        self._port = parts.port or (443 if parts.scheme == "https" else 80)
+        self._host_header = parts.netloc  # as configured, without userinfo (config forbids it)
+        self._path = parts.path.rstrip("/") + _PATH
+        timeout = config.timeout_s
+        # The wait for the status is bounded in `open`; a stream may stay silent between chunks.
+        self._client = httpx.AsyncClient(
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+            timeout=httpx.Timeout(connect=timeout, read=None, write=timeout, pool=timeout),
+        )
+        self._client.headers.clear()  # nothing but what `open` sets goes out
+
+    async def _resolve(self) -> str:
+        """Resolve the host now; every address must be loopback. Returns the one to connect to."""
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(
+                self._host, self._port, type=socket.SOCK_STREAM
+            )
+        except OSError as exc:
+            raise UpstreamUnreachable(
+                f"upstream {self.name!r} unreachable (host not resolvable: {type(exc).__name__})"
+            ) from exc
+        addresses = [str(info[4][0]) for info in infos]
+        try:
+            all_loopback = bool(addresses) and all(_is_loopback(a) for a in addresses)
+        except ValueError:
+            all_loopback = False
+        if not all_loopback:
+            raise UpstreamUnreachable(
+                f"upstream {self.name!r} refused: its host does not resolve to loopback only"
+            )
+        v4 = [a for a in addresses if ":" not in a]
+        return (v4 or addresses)[0]
+
+    def _headers(self, parsed: Mapping[str, Any]) -> dict[str, str]:
+        streaming = parsed.get("stream") is True
+        headers = {
+            "Host": self._host_header,
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if streaming else "application/json",
+        }
+        env = self._config.api_key_env
+        if env is not None:
+            key = os.environ.get(env)
+            if not key:
+                raise UpstreamUnreachable(
+                    f"upstream {self.name!r} needs the environment variable {env}, which is not set"
+                )
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
+
+    async def open(self, body: bytes, parsed: Mapping[str, Any]) -> UpstreamReply:
+        headers = self._headers(parsed)
+        address = await self._resolve()
+        literal = f"[{address}]" if ":" in address else address
+        url = f"{self._scheme}://{literal}:{self._port}{self._path}"
+        # A literal address cannot match a certificate issued to a name: for https the original
+        # host name is passed as the TLS server name (httpcore's `sni_hostname` extension, which
+        # httpcore 1.0.9 uses as `server_hostname` for the handshake and the name check).
+        extensions: dict[str, Any] = {}
+        if self._scheme == "https":
+            extensions["sni_hostname"] = self._host
+        request = self._client.build_request(
+            "POST", url, headers=headers, content=body, extensions=extensions
+        )
+        try:
+            async with asyncio.timeout(self._config.timeout_s):
+                response = await self._client.send(request, stream=True)
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            raise UpstreamUnreachable(
+                f"upstream {self.name!r} unreachable ({type(exc).__name__})"
+            ) from exc
+        return UpstreamReply(
+            status=response.status_code,
+            headers={k.lower(): v for k, v in response.headers.items() if reply_header_allowed(k)},
+            chunks=self._chunks(response),
+            _close=response.aclose,
+        )
+
+    async def _chunks(self, response: httpx.Response) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in response.aiter_raw():
+                if chunk:
+                    yield chunk
+        except (httpx.HTTPError, OSError) as exc:
+            await response.aclose()
+            raise UpstreamLost(
+                f"upstream {self.name!r} lost mid-reply ({type(exc).__name__})"
+            ) from exc
+        else:
+            await response.aclose()
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
