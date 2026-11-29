@@ -16,18 +16,20 @@ from lite_aicli.local.library import Local, UpstreamError
 from lite_aicli.upstreams import Upstreams
 from lite_aicli.upstreams.base import Upstream
 from lite_aicli.upstreams.cli import CliUpstream
-from lite_aicli.upstreams.config import CliUpstreamConfig, parse
+from lite_aicli.upstreams.config import FEATURES, CliUpstreamConfig, parse
 from lite_aicli.upstreams.errors import (
     AicliError,
     BadRequest,
     Busy,
     ModelNotAllowed,
+    OverLimit,
     UpstreamLost,
     UpstreamUnreachable,
 )
 from lite_aicli.upstreams.layer import UpstreamConfig
+from lite_aicli.upstreams.usage import UsageStore
 from tests.fakes import FakeQuery, RecordingTransport, assistant, init_message, result, stream_text
-from tests.layer_fakes import SSE, Clock, Env, Feed, at
+from tests.layer_fakes import SSE, Clock, Env, FakeUpstream, Feed, at, config
 
 REQ: dict[str, Any] = {"model": "m1", "messages": [{"role": "user", "content": "hi"}]}
 
@@ -379,14 +381,28 @@ async def test_models_and_aclose_delegate(tmp_path: Path) -> None:
     assert env.a.closed and env.b.closed
 
 
-async def test_from_config_loads_the_file_and_builds_the_layer(tmp_path: Path) -> None:
+async def test_from_config_loads_the_file_and_passes_kwargs_to_the_layer(tmp_path: Path) -> None:
     path = tmp_path / "c.toml"
     path.write_text(
         '[upstreams.a]\nkind = "http"\nbase_url = "http://127.0.0.1:1"\nmodels = ["m1"]\n'
     )
-    local = Local.from_config(path, state_dir=tmp_path / "s", clock=Clock(at(29)))
+    fakes: list[FakeUpstream] = []
+
+    def build(c: UpstreamConfig) -> Upstream:
+        fake = FakeUpstream(c.name, c.models, FEATURES, c.max_concurrency)
+        fake.feeds.append(Feed(b'{"ok": 1}'))
+        fakes.append(fake)
+        return fake
+
+    state = tmp_path / "s"
+    local = Local.from_config(path, state_dir=state, clock=Clock(at(29)), build=build)
     assert [m["id"] for m in local.models()] == ["m1"]
+    assert await local.chat_completions(REQ) == {"ok": 1}
+    assert (state / "usage.json").exists()
+    today = UsageStore(state, Clock(at(29))).today()
+    assert (today.date, today.requests) == ("2026-11-29", 1)
     await local.aclose()
+    assert fakes[0].closed
 
 
 def test_from_config_with_a_missing_file_is_a_config_error(tmp_path: Path) -> None:
@@ -456,3 +472,54 @@ async def test_busy_passes_through_while_a_stream_holds_the_slot(tmp_path: Path)
         await gen.aclose()
     env.a.feeds.append(Feed(b'{"ok": 1}'))
     assert await local.chat_completions(REQ) == {"ok": 1}
+
+
+# --- fix round 1: limits and hostile bodies ---
+
+
+async def test_over_limit_surfaces_from_chat_completions(tmp_path: Path) -> None:
+    env = Env(tmp_path, config(limits={"max_reply_bytes": 1024}))
+    feed = Feed(*[b"x" * 512] * 8)
+    env.a.feeds.append(feed)
+    with pytest.raises(OverLimit):
+        await Local(env.layer).chat_completions(REQ)
+    assert feed.closed == 1
+    assert env.layer._active["a"] == 0
+
+
+async def test_over_limit_surfaces_from_the_stream(tmp_path: Path) -> None:
+    env = Env(tmp_path, config(limits={"max_reply_bytes": 1024}))
+    feed = Feed(*[ev(t="x" * 400)] * 8, headers=SSE)
+    env.a.feeds.append(feed)
+    seen: list[dict[str, Any]] = []
+    with pytest.raises(OverLimit):
+        async for e in Local(env.layer).chat_completions_stream(REQ):
+            seen.append(e)
+    assert 0 < len(seen) < 8
+    assert feed.closed == 1
+    assert env.layer._active["a"] == 0
+
+
+DEEP = b"[" * 1_000_000
+
+
+async def test_a_deeply_nested_success_body_is_upstream_lost(tmp_path: Path) -> None:
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(DEEP))
+    with pytest.raises(UpstreamLost):
+        await Local(env.layer).chat_completions(REQ)
+
+
+async def test_a_deeply_nested_error_body_is_upstream_error_without_a_body(tmp_path: Path) -> None:
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(DEEP, status=500))
+    with pytest.raises(UpstreamError) as raised:
+        await Local(env.layer).chat_completions(REQ)
+    assert (raised.value.status, raised.value.upstream_body) == (500, None)
+
+
+async def test_a_deeply_nested_data_line_is_upstream_lost(tmp_path: Path) -> None:
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(b"data: " + DEEP + b"\n\n", headers=SSE))
+    with pytest.raises(UpstreamLost):
+        await collect(Local(env.layer))

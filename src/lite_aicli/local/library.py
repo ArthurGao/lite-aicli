@@ -107,7 +107,10 @@ _SKIP: Any = object()
 
 
 class Local:
-    """Chat completions over the configured upstreams, in this process."""
+    """Chat completions over the configured upstreams, in this process.
+
+    `Local` owns the `Upstreams` it is given: `aclose()` closes that layer and the upstreams in it.
+    """
 
     def __init__(self, upstreams: Upstreams) -> None:
         self._layer = upstreams
@@ -137,6 +140,11 @@ class Local:
     async def chat_completions_stream(
         self, request: Mapping[str, Any], *, upstream: str | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
+        """Yield the reply's events. Consume it to the end, or close the generator.
+
+        After an early `break` the upstream reply (and its concurrency slot) is released only when
+        the generator is closed: call `await gen.aclose()` or wrap it in `contextlib.aclosing`.
+        """
         raw = _encode({**request, "stream": True})
         reply = await self._layer.open(raw, upstream=upstream)
         try:
