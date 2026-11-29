@@ -362,6 +362,11 @@ claude = [
 connect = [
     { name = "websockets" },
 ]
+hub = [
+    { name = "starlette" },
+    { name = "uvicorn" },
+    { name = "websockets" },
+]
 serve = [
     { name = "starlette" },
     { name = "uvicorn" },
@@ -381,12 +386,15 @@ dev = [
 requires-dist = [
     { name = "claude-agent-sdk", marker = "extra == 'claude'", specifier = "==0.2.174" },
     { name = "httpx", specifier = "==0.28.1" },
+    { name = "starlette", marker = "extra == 'hub'", specifier = "==1.10.0" },
     { name = "starlette", marker = "extra == 'serve'", specifier = "==1.10.0" },
     { name = "typer", specifier = "==0.29.3" },
+    { name = "uvicorn", marker = "extra == 'hub'", specifier = "==0.55.0" },
     { name = "uvicorn", marker = "extra == 'serve'", specifier = "==0.55.0" },
     { name = "websockets", marker = "extra == 'connect'", specifier = "==17.4" },
+    { name = "websockets", marker = "extra == 'hub'", specifier = "==17.4" },
 ]
-provides-extras = ["claude", "serve", "connect"]
+provides-extras = ["claude", "serve", "connect", "hub"]
 
 [package.metadata.requires-dev]
 dev = [

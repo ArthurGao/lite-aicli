@@ -1,5 +1,5 @@
 """The `liteaicli` command line: `serve`, `connect`, `accept-risk`, `status`, `doctor`,
-`hub token`. No logic lives here."""
+`hub token`, `hub serve`. No logic lives here."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ DEFAULT_PORT = 8761  # equals lite_aicli.local.server.DEFAULT_PORT (a test pins 
 # module needs the `serve` extra, so `status` and `doctor` must not import it for a default.
 _SERVER_MODULE = "lite_aicli.local.server"
 _CLIENT_MODULE = "lite_aicli.connector.client"  # needs the `connect` extra (websockets)
+_HUB_MODULE = "lite_aicli.hub.app"  # needs the `hub` extra (starlette, uvicorn, websockets)
+HUB_PORT = 8760  # equals lite_aicli.hub.app.DEFAULT_PORT (a test pins it)
 
 
 def _missing_extra(extra: str) -> str:
@@ -229,6 +231,33 @@ def token_revoke(
         typer.echo(f"liteaicli: no token with id {token_id}", err=True)
         raise typer.Exit(1)
     typer.echo(f"revoked {token_id}")
+
+
+@hub_app.command("serve")
+def hub_serve(
+    host: Annotated[
+        str, typer.Option("--host", help="Loopback address: 127.0.0.1 or ::1.")
+    ] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535, help="Loopback port.")] = HUB_PORT,
+    tokens: Annotated[
+        Path | None,
+        typer.Option("--tokens", help="Token file (default: the one `hub token` uses)."),
+    ] = None,
+) -> None:
+    """Serve the hub alone on loopback: /connect and the facade. The facade key comes from
+    LITEAICLI_FACADE_KEY (at least 32 characters)."""
+    hub = _import_extra(_HUB_MODULE, "hub", ("starlette", "uvicorn", "websockets", "anyio"))
+    from lite_aicli.hub import tokens as token_module
+
+    key = os.environ.get("LITEAICLI_FACADE_KEY") or None
+    try:
+        hub.check_serve(host, port, key)
+    except ValueError as exc:
+        typer.echo(f"liteaicli: {exc}", err=True)
+        raise typer.Exit(2) from None
+    path = tokens if tokens is not None else layer.default_state_dir() / token_module.DEFAULT_FILE
+    with _expected_errors():
+        hub.run(path, facade_key=key, host=host, port=port)
 
 
 def main() -> None:

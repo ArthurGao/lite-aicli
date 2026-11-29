@@ -10,7 +10,9 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from lite_aicli.hub.app import Hub
     from lite_aicli.hub.connect import ConnectEndpoint, connect_route
+    from lite_aicli.hub.facade import ReplyCut
     from lite_aicli.hub.registry import Connection, HubRequestError, Registry, RequestHandle
     from lite_aicli.hub.tokens import (
         FileTokenStore,
@@ -22,6 +24,8 @@ if TYPE_CHECKING:
     )
 
 _WHERE = {
+    "Hub": "app",
+    "ReplyCut": "facade",
     "ConnectEndpoint": "connect",
     "connect_route": "connect",
     "Connection": "registry",
@@ -40,9 +44,11 @@ __all__ = [
     "ConnectEndpoint",
     "Connection",
     "FileTokenStore",
+    "Hub",
     "HubRequestError",
     "InMemoryTokenStore",
     "Registry",
+    "ReplyCut",
     "RequestHandle",
     "TokenEntry",
     "TokenFileError",

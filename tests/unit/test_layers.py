@@ -214,3 +214,26 @@ def test_the_hub_registry_loads_no_server_library() -> None:
         "{'starlette', 'uvicorn', 'anyio', 'websockets'}))"
     )
     assert _run(code) == "[]"
+
+
+def test_the_facade_and_hub_app_import_only_hub_and_protocol_from_the_package() -> None:
+    code = (
+        "import lite_aicli.hub.app, lite_aicli.hub.facade, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.') and not "
+        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol'))));"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in {'claude_agent_sdk', 'httpx'}));"
+        "print(lite_aicli.hub.Hub.__module__)"
+    )
+    first, second, third = _run(code).splitlines()
+    assert first == "[]"
+    assert second == "[]"
+    assert third == "lite_aicli.hub.app"
+
+
+def test_the_hub_package_loads_neither_the_facade_nor_the_app_until_asked() -> None:
+    code = (
+        "import lite_aicli.hub, lite_aicli.hub.tokens, sys;"
+        "print(sorted(m for m in sys.modules if m in "
+        "{'lite_aicli.hub.app', 'lite_aicli.hub.facade'}))"
+    )
+    assert _run(code) == "[]"

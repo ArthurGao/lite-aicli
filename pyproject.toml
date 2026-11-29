@@ -22,6 +22,11 @@ serve = [
 connect = [
     "websockets==17.4",
 ]
+hub = [
+    "starlette==1.10.0",
+    "uvicorn==0.55.0",
+    "websockets==17.4",
+]
 
 [project.scripts]
 liteaicli = "lite_aicli.cli:main"

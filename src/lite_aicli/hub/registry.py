@@ -123,6 +123,7 @@ class RequestHandle:
         self._failure: Failure | None = None
         self._returned_last = False
         self._wake = asyncio.Event()
+        self._cut = asyncio.Event()
 
     @property
     def buffered(self) -> int:
@@ -150,6 +151,13 @@ class RequestHandle:
 
     async def __anext__(self) -> Reply:
         return await self.next()
+
+    async def cut(self) -> Failure:
+        """Wait until the request is cut (`HubRequestError`'s code); never returns for a reply
+        that ends normally. A reader blocked on a slow host races this against its write."""
+        await self._cut.wait()
+        assert self._failure is not None
+        return self._failure
 
     async def cancel(self) -> None:
         """Stop the request: a `Cancel` goes to the connector unless the reply already ended."""
@@ -189,6 +197,7 @@ class RequestHandle:
             self._items.clear()  # a cut reply hands nothing more out
             self._bytes = 0
             self._wake.set()
+            self._cut.set()
 
 
 class Connection:
