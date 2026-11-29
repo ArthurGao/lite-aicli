@@ -9,6 +9,9 @@ import logging
 import os
 import random
 import signal
+import subprocess
+import sys
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -147,6 +150,11 @@ class FakeSocket:
             self._lost(ConnectionClosed(None, Close(code, reason), None))
             self.incoming.put_nowait(_WAKE)
 
+    def lose(self, exc: ConnectionClosed) -> None:
+        """End the socket as websockets would after closing on its own (too big, ping timeout)."""
+        self._lost(exc)
+        self.incoming.put_nowait(_WAKE)
+
     def _lost(self, exc: ConnectionClosed) -> None:
         if self._exc is None:
             self._exc = exc
@@ -247,8 +255,10 @@ def env(tmp_path: Path) -> Env:
 
 
 async def test_the_handshake_dials_with_the_token_header_and_subprotocol_then_hello(
-    env: Env,
+    env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    for name in ("HTTPS_PROXY", "https_proxy", "WSS_PROXY", "wss_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
     sock = FakeSocket()
     h = Harness(env, sock)
     h.start()
@@ -264,6 +274,7 @@ async def test_the_handshake_dials_with_the_token_header_and_subprotocol_then_he
         "open_timeout": 10,
         "close_timeout": 5,
         "logger": options["logger"],
+        "proxy": None,  # never an environment or system proxy
     }
     assert sock.frames() == [hello_of(env)]
     sock.push(Welcome("default", "0.1.0", 7))
@@ -284,12 +295,26 @@ async def test_the_handshake_dials_with_the_token_header_and_subprotocol_then_he
         ("https://hub.example/aicli/connect", "wss://hub.example/aicli/connect"),
         ("wss://hub.example:8443/aicli/connect", "wss://hub.example:8443/aicli/connect"),
         ("http://127.0.0.1:8760/aicli/connect", "ws://127.0.0.1:8760/aicli/connect"),
-        ("ws://localhost:8760/aicli/connect", "ws://localhost:8760/aicli/connect"),
+        ("ws://127.0.0.2:8760/aicli/connect", "ws://127.0.0.2:8760/aicli/connect"),
+        ("wss://localhost:8443/aicli/connect", "wss://localhost:8443/aicli/connect"),
+        ("https://localhost/aicli/connect", "wss://localhost/aicli/connect"),
         ("http://[::1]:8760/aicli/connect", "ws://[::1]:8760/aicli/connect"),
     ],
 )
 def test_dial_url_maps_http_schemes_to_websocket_ones(hub: str, url: str) -> None:
     assert dial_url(hub) == url
+
+
+@pytest.mark.parametrize(
+    "hub", ["ws://localhost:8760/aicli/connect", "http://localhost:8760/aicli/connect"]
+)
+def test_a_plain_hub_must_name_a_literal_loopback_address_not_localhost(hub: str) -> None:
+    with pytest.raises(ConfigError) as caught:
+        dial_url(hub)
+    assert str(caught.value) == (
+        "hub over ws or http must name a literal loopback address, not localhost: "
+        "use 127.0.0.1 or [::1]"
+    )
 
 
 @pytest.mark.parametrize(
@@ -416,7 +441,7 @@ async def test_nothing_from_the_hub_for_three_ping_intervals_closes_and_redials(
         await h.clock.advance(5)
     assert first.closed_with is None
     await h.clock.advance(5)  # 15 s = 3 x ping_s since the welcome
-    assert first.closed_with == (1011, "nothing from the hub for 15 s")
+    assert first.closed_with == (1011, "no frame read from the hub for 15 s")
     assert len(h.connect.calls) == 1  # waiting out the backoff
     await h.clock.advance(2)
     await second.until(lambda fs: len(fs) == 1)
@@ -465,7 +490,29 @@ async def test_failed_dials_back_off_from_1_s_doubling_to_60_s_with_seeded_jitte
     assert h.status[1] == f"could not connect (OSError); retrying in {h.clock.sleeps[0]:.1f} s"
 
 
-async def test_backoff_restarts_at_1_s_after_a_welcomed_connection(env: Env) -> None:
+async def test_a_hub_that_welcomes_then_drops_at_once_is_redialled_with_growing_delays(
+    env: Env,
+) -> None:
+    socks = [FakeSocket() for _ in range(3)]
+    h = Harness(env, *socks, seed=3)
+    h.start()
+    for sock in socks[:2]:
+        await welcomed(sock)
+        sock.hub_close(1006)
+        await spin()
+        await h.clock.advance(3)
+    await socks[2].until(lambda fs: len(fs) == 1)
+    rng = random.Random(3)
+    first, second = (b * (1 + rng.uniform(-0.2, 0.2)) for b in (1, 2))
+    assert [s for s in h.status if s.startswith("connection lost")] == [
+        f"connection lost (closed by the hub, code 1006); reconnecting in {first:.1f} s",
+        f"connection lost (closed by the hub, code 1006); reconnecting in {second:.1f} s",
+    ]
+    h.stop.set()
+    assert await h.result() == 0
+
+
+async def test_backoff_restarts_at_1_s_after_a_link_that_stayed_up_60_s(env: Env) -> None:
     socks = [FakeSocket() for _ in range(3)]
     h = Harness(env, OSError("x"), OSError("x"), *socks, seed=3)
     h.start()
@@ -473,6 +520,11 @@ async def test_backoff_restarts_at_1_s_after_a_welcomed_connection(env: Env) -> 
     await h.clock.advance(1.5)  # first backoff (about 1 s)
     await h.clock.advance(3)  # second (about 2 s)
     await welcomed(socks[0])
+    for _ in range(12):  # 60 s up, the hub answering every keepalive
+        await h.clock.advance(5)
+        socks[0].push(Pong())
+        await spin()
+    assert socks[0].closed_with is None
     socks[0].hub_close(1006)
     await spin()
     await h.clock.advance(2)
@@ -484,8 +536,94 @@ async def test_backoff_restarts_at_1_s_after_a_welcomed_connection(env: Env) -> 
         f"could not connect (OSError); retrying in {second:.1f} s",
         f"connection lost (closed by the hub, code 1006); reconnecting in {third:.1f} s",
     ]
-    assert h.clock.sleeps[:2] == [first, second]
-    assert third in h.clock.sleeps
+    h.stop.set()
+    assert await h.result() == 0
+
+
+async def test_a_link_up_just_under_60_s_does_not_reset_the_backoff(env: Env) -> None:
+    socks = [FakeSocket() for _ in range(2)]
+    h = Harness(env, OSError("x"), *socks, seed=3)
+    h.start()
+    await spin()
+    await h.clock.advance(1.5)
+    await welcomed(socks[0])
+    for _ in range(11):
+        await h.clock.advance(5)
+        socks[0].push(Pong())
+        await spin()
+    await h.clock.advance(4.9)  # 59.9 s up
+    socks[0].hub_close(1006)
+    await spin()
+    rng = random.Random(3)
+    _, second = (b * (1 + rng.uniform(-0.2, 0.2)) for b in (1, 2))
+    assert h.status[-1] == (
+        f"connection lost (closed by the hub, code 1006); reconnecting in {second:.1f} s"
+    )
+    h.stop.set()
+    assert await h.result() == 0
+
+
+# ---- the hub's ping interval is clamped ---------------------------------------------------------
+
+
+async def test_a_huge_ping_s_is_clamped_to_60_s_for_every_timer(env: Env) -> None:
+    first, second = FakeSocket(), FakeSocket()
+    first.block = lambda frame: isinstance(frame, Chunk)
+    h = Harness(env, first, second)
+    env.a.feeds.append(Feed(b"first", end=False))
+    h.start()
+    await welcomed(first, ping_s=3600)
+    assert (first.ping_interval, first.ping_timeout) == (60, 120)
+    await h.clock.advance(60)
+    assert first.frames()[1:] == [Ping()]  # the connector's own ping, every 60 s
+    first.push(request("r1"))
+    await first.until(lambda fs: Head("r1", 200, JSON) in fs)
+    await spin()
+    await h.clock.advance(179)
+    assert first.closed_with is None
+    await h.clock.advance(1)  # 180 s = 3 x 60 s since the chunk's send began
+    assert first.closed_with == (1011, "a send to the hub took over 180 s")
+    h.stop.set()
+    assert await h.result() == 0
+
+
+async def test_a_huge_ping_s_still_closes_an_idle_link_after_180_s(env: Env) -> None:
+    sock = FakeSocket()
+    h = Harness(env, sock, FakeSocket())
+    h.start()
+    await welcomed(sock, ping_s=3600)
+    for _ in range(2):
+        await h.clock.advance(60)
+    assert sock.closed_with is None
+    await h.clock.advance(60)
+    assert sock.closed_with == (1011, "no frame read from the hub for 180 s")
+    h.stop.set()
+    assert await h.result() == 0
+
+
+# ---- closes the connector's own websockets layer made ------------------------------------------
+
+
+@pytest.mark.parametrize("echoed", [False, True])
+async def test_a_close_websockets_made_itself_is_reported_as_the_connectors(
+    env: Env, echoed: bool
+) -> None:
+    first, second = FakeSocket(), FakeSocket()
+    h = Harness(env, first, second)
+    h.start()
+    await welcomed(first)
+    sent = Close(1009, "frame exceeds limit")
+    if echoed:  # the hub echoed the close the connector sent first
+        first.lose(ConnectionClosed(Close(1009, ""), sent, False))
+    else:
+        first.lose(ConnectionClosed(None, sent, None))
+    await spin()
+    assert h.status[-1].startswith(
+        "connection lost (the connector closed the connection, code 1009: frame exceeds limit); "
+        "reconnecting in "
+    )
+    await h.clock.advance(2)
+    await second.until(lambda fs: len(fs) == 1)
     h.stop.set()
     assert await h.result() == 0
 
@@ -874,3 +1012,188 @@ async def test_a_signal_stops_the_connector_cleanly_with_exit_code_0(
     assert closed == [1001]
     assert env.a.closed and env.b.closed  # the layer was closed before the loop could end
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+
+# ---- proxies ------------------------------------------------------------------------------------
+
+_PROXY_VARS = (
+    "HTTPS_PROXY", "https_proxy", "WSS_PROXY", "wss_proxy", "WS_PROXY", "ws_proxy",
+    "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "SOCKS_PROXY", "socks_proxy",
+)  # fmt: skip
+
+
+async def test_a_real_dial_never_goes_through_an_environment_proxy(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits: list[bytes] = []
+
+    async def probe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        hits.append(await reader.read(200))
+        writer.close()
+
+    proxy = await asyncio.start_server(probe, "127.0.0.1", 0)
+    proxy_port = proxy.sockets[0].getsockname()[1]
+    for name in _PROXY_VARS:
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy_port}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    async def handler(ws: ServerConnection) -> None:
+        await ws.recv()
+        await ws.send(encode(Welcome("default", "0.1.0", 20)))
+        await ws.close(4001)
+
+    async with (
+        proxy,
+        serve(handler, "127.0.0.1", 0, subprotocols=[Subprotocol(SUBPROTOCOL)]) as hub,
+    ):
+        hub_port = hub.sockets[0].getsockname()[1]
+        # ws: the real hub is reached directly.
+        code = await asyncio.wait_for(
+            run_connector(
+                hub_config(f"ws://127.0.0.1:{hub_port}/aicli/connect"),
+                token=TOKEN,
+                upstreams=env.layer,
+                on_status=lambda s: None,
+            ),
+            5.0,
+        )
+        assert code == 5
+        # wss: a dial to a loopback port with no TLS server fails on its own, not at the proxy.
+        stop = asyncio.Event()
+        status: list[str] = []
+
+        def on_status(line: str) -> None:
+            status.append(line)
+            if line.startswith("could not connect"):
+                stop.set()
+
+        assert (
+            await asyncio.wait_for(
+                run_connector(
+                    hub_config(f"wss://127.0.0.1:{hub_port}/aicli/connect"),
+                    token=TOKEN,
+                    upstreams=env.layer,
+                    on_status=on_status,
+                    sleep=FakeClock().sleep,
+                    stop=stop,
+                ),
+                5.0,
+            )
+            == 0
+        )
+    assert hits == []
+    assert status[1].startswith("could not connect (")
+
+
+# ---- a second signal ----------------------------------------------------------------------------
+
+
+async def test_a_second_signal_during_a_slow_shutdown_exits_at_once(env: Env) -> None:
+    feed = GatedFeed(b"first", end=False)
+    env.a.feeds.append(feed)
+    chunk_seen = asyncio.Event()
+
+    async def handler(ws: ServerConnection) -> None:
+        await ws.recv()
+        await ws.send(encode(Welcome("default", "0.1.0", 20)))
+        await ws.send(encode(request("r1")))
+        with contextlib.suppress(ConnectionClosed):
+            while True:
+                if isinstance(decode(str(await ws.recv())), Chunk):
+                    chunk_seen.set()
+
+    exits: list[int] = []
+    async with serve(handler, "127.0.0.1", 0, subprotocols=[Subprotocol(SUBPROTOCOL)]) as server:
+        port = server.sockets[0].getsockname()[1]
+        status: list[str] = []
+        task = asyncio.create_task(
+            run_until_signalled(
+                hub_config(f"ws://127.0.0.1:{port}/aicli/connect"),
+                token=TOKEN,
+                upstreams=env.layer,
+                on_status=status.append,
+                force_exit=exits.append,
+            )
+        )
+        await asyncio.wait_for(chunk_seen.wait(), 5.0)
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(feed.closing.wait(), 5.0)  # the shutdown waits on this close
+        await spin()
+        assert exits == []
+        os.kill(os.getpid(), signal.SIGINT)
+        await spin()
+        assert exits == [130]
+        assert status[-2:] == [
+            "stopping; signal again to exit at once",
+            "a second signal cut the shutdown short; exiting now",
+        ]
+        feed.gate.set()
+        assert await asyncio.wait_for(task, 5.0) == 0
+
+
+_CHILD = """
+import asyncio, sys, tempfile
+from dataclasses import replace
+from pathlib import Path
+from websockets.asyncio.server import serve
+from websockets.typing import Subprotocol
+from lite_aicli.connector.client import run_until_signalled
+from lite_aicli.protocol import SUBPROTOCOL, Chunk, Request, Welcome, decode, encode
+from tests.layer_fakes import Env, GatedFeed, body, config
+
+async def main():
+    env = Env(Path(tempfile.mkdtemp()))
+    env.a.feeds.append(GatedFeed(b"first", end=False))  # its close never ends
+
+    async def handler(ws):
+        await ws.recv()
+        await ws.send(encode(Welcome("default", "0.1.0", 20)))
+        req = Request("r1", None, "POST", "/v1/chat/completions", (), body().decode())
+        await ws.send(encode(req))
+        while True:
+            if isinstance(decode(str(await ws.recv())), Chunk):
+                print("ready", flush=True)
+
+    async with serve(handler, "127.0.0.1", 0, subprotocols=[Subprotocol(SUBPROTOCOL)]) as server:
+        port = server.sockets[0].getsockname()[1]
+        cfg = replace(config(), hub=f"ws://127.0.0.1:{port}/aicli/connect")
+        code = await run_until_signalled(
+            cfg, token="t", upstreams=env.layer, on_status=lambda s: print(s, flush=True)
+        )
+    sys.exit(code)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize(("sig", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+def test_a_second_signal_ends_the_process_with_128_plus_the_signal(
+    sig: signal.Signals, code: int
+) -> None:
+    root = Path(__file__).resolve().parents[2]
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _CHILD],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        while (line := proc.stdout.readline()) and line.strip() != "ready":
+            pass
+        assert line.strip() == "ready", proc.stderr.read() if proc.stderr else ""
+        proc.send_signal(sig)
+        while (line := proc.stdout.readline()) and "signal again" not in line:
+            pass
+        started = time.monotonic()
+        proc.send_signal(sig)
+        out, err = proc.communicate(timeout=5)
+        assert proc.returncode == code, err
+        assert time.monotonic() - started < 2  # not the 10 s close grace
+        assert out.splitlines()[-1] == "a second signal cut the shutdown short; exiting now"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

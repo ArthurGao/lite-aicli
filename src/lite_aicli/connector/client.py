@@ -16,6 +16,7 @@ import random
 import re
 import signal
 import stat
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -40,7 +41,7 @@ from lite_aicli.protocol import (
     decode,
     encode,
 )
-from lite_aicli.upstreams.config import Config, loopback_host, url_parts
+from lite_aicli.upstreams.config import Config, ip_is_loopback, loopback_host, url_parts
 from lite_aicli.upstreams.errors import ConfigError
 
 if TYPE_CHECKING:
@@ -50,6 +51,8 @@ _log = logging.getLogger(__name__)
 
 TOKEN_ENV = "LITEAICLI_TOKEN"
 DEFAULT_PING_S = 20  # until the hub's welcome names its own interval (design §4.2)
+MAX_PING_S = 60  # the hub may name up to 3600; the connector's own timers never wait that long
+STABLE_S = 60.0  # a link up this long since its welcome restarts the backoff at 1 s
 OPEN_TIMEOUT_S = 10.0
 CLOSE_TIMEOUT_S = 5.0
 BACKOFF_FIRST_S = 1.0
@@ -125,6 +128,13 @@ def dial_url(hub: str | None) -> str:
     scheme = _SCHEMES.get(parts.scheme)
     if scheme is None or not parts.hostname or (scheme == "ws" and not loopback_host(hub)):
         raise ConfigError("hub must be https or wss unless its host is loopback", key="hub")
+    if scheme == "ws" and not ip_is_loopback(parts.hostname):
+        # A name could resolve elsewhere; plain text goes only to a literal loopback address.
+        raise ConfigError(
+            "hub over ws or http must name a literal loopback address, not localhost: "
+            "use 127.0.0.1 or [::1]",
+            key="hub",
+        )
     return parts._replace(scheme=scheme).geturl()
 
 
@@ -239,25 +249,43 @@ class _Link:
         self._down = asyncio.Event()
         self.hub_code: int | None = None  # the close code the hub sent, when it closed first
         self.why = ""
-        self.welcomed = False
+        self.welcomed_at: float | None = None
+        self.down_at: float | None = None
         self._closer: asyncio.Task[None] | None = None
         self._tasks: list[asyncio.Task[Any]] = []
 
     # -- ending the link (the first reason wins) --
 
     def _lost(self, exc: ConnectionClosed) -> None:
-        if not self._down.is_set():
-            code = exc.rcvd.code if exc.rcvd is not None else None
-            self.hub_code = code
-            self.why = (
-                f"closed by the hub, code {code}" if code is not None else "the connection broke"
-            )
-            self._down.set()
+        if self._down.is_set():
+            return
+        ours_first = exc.sent is not None and exc.rcvd_then_sent is not True
+        if ours_first and exc.sent is not None:  # websockets closed it (too big, ping timeout)
+            reason = f": {exc.sent.reason}" if exc.sent.reason else ""
+            self.why = f"the connector closed the connection, code {exc.sent.code}{reason}"
+        elif exc.rcvd is not None:
+            self.hub_code = exc.rcvd.code
+            self.why = f"closed by the hub, code {exc.rcvd.code}"
+        else:
+            self.why = "the connection broke"
+        self._went_down()
+
+    def _went_down(self) -> None:
+        self.down_at = self._clock()
+        self._down.set()
+
+    @property
+    def stable(self) -> bool:
+        """Whether the link stayed up `STABLE_S` from its welcome."""
+        if self.welcomed_at is None:
+            return False
+        end = self.down_at if self.down_at is not None else self._clock()
+        return end - self.welcomed_at >= STABLE_S
 
     def _kill(self, code: int, why: str) -> None:
         if not self._down.is_set():
             self.why = why
-            self._down.set()
+            self._went_down()
             self._closer = asyncio.create_task(self._ws.close(code, why))
             self._closer.add_done_callback(_retrieve)
 
@@ -323,12 +351,11 @@ class _Link:
         if not isinstance(frame, Welcome):
             self._kill(CLOSE_PROTOCOL, "the hub's first frame was not welcome")
             return False
-        self._ping_s = frame.ping_s
-        self._last_rx = self._clock()
+        self._ping_s = min(frame.ping_s, MAX_PING_S)
+        self._last_rx = self.welcomed_at = self._clock()
         # websockets' own keepalive reads these on each round.
-        self._ws.ping_interval = frame.ping_s
-        self._ws.ping_timeout = 2 * frame.ping_s
-        self.welcomed = True
+        self._ws.ping_interval = self._ping_s
+        self._ws.ping_timeout = 2 * self._ping_s
         self._on_status(f"connected to the hub as account {frame.account}")
         return True
 
@@ -359,7 +386,7 @@ class _Link:
             await self._sleep(self._ping_s)
             idle = 3 * self._ping_s
             if self._clock() - self._last_rx >= idle:
-                self._kill(_INTERNAL, f"nothing from the hub for {idle} s")
+                self._kill(_INTERNAL, f"no frame read from the hub for {idle} s")
                 return
             try:
                 await self._send(Ping())
@@ -415,9 +442,10 @@ async def run_connector(
         "open_timeout": OPEN_TIMEOUT_S,
         "close_timeout": CLOSE_TIMEOUT_S,
         "logger": _QuietLogger(logging.getLogger("websockets.client")),
+        # Never an environment or system proxy (websockets reads both by default), as the http
+        # upstream never trusts the environment; proxy support would need its own config key.
+        "proxy": None,
     }
-    if url.startswith("ws:"):
-        options["proxy"] = None  # a loopback hub is dialled directly, never through a proxy
     del token
     attempt = 0
     while not stop.is_set():
@@ -442,7 +470,7 @@ async def run_connector(
                 exit_code, message = _STOPS[link.hub_code]
                 on_status(message)
                 return exit_code
-            if link.welcomed:
+            if link.stable:
                 attempt = 0
             delay = _backoff(attempt, rng)
             attempt += 1
@@ -469,15 +497,37 @@ async def _until_stopped[T](aw: Awaitable[T], stop: asyncio.Event) -> T:
     raise _Stopped
 
 
+def _exit_now(code: int) -> None:
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+    os._exit(code)
+
+
 async def run_until_signalled(
-    config: Config, *, token: str, upstreams: Upstreams, on_status: Callable[[str], None]
+    config: Config,
+    *,
+    token: str,
+    upstreams: Upstreams,
+    on_status: Callable[[str], None],
+    force_exit: Callable[[int], None] = _exit_now,
 ) -> int:
-    """`run_connector` until SIGINT or SIGTERM, which stop it cleanly (exit code 0)."""
+    """`run_connector` until SIGINT or SIGTERM, which stop it cleanly (exit code 0). A second
+    signal during the shutdown exits the process at once with 128 + its number."""
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     signals = (signal.SIGINT, signal.SIGTERM)
+
+    def on_signal(sig: signal.Signals) -> None:
+        if not stop.is_set():
+            on_status("stopping; signal again to exit at once")
+            stop.set()
+            return
+        on_status("a second signal cut the shutdown short; exiting now")
+        force_exit(128 + sig)
+
     for sig in signals:
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, on_signal, sig)
     try:
         return await run_connector(
             config, token=token, upstreams=upstreams, on_status=on_status, stop=stop
