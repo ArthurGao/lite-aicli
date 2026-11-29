@@ -109,6 +109,10 @@ def test_read_tail_survives_a_deeply_nested_line(tmp_path: Path) -> None:
 # --- final fix wave B3: rotation and a tail read from the end ------------------------------------
 
 
+def _statuses(path: Path) -> list[int]:
+    return [json.loads(line)["status"] for line in path.read_text().splitlines()]
+
+
 def test_the_log_rotates_to_dot_one_once_it_passes_its_size(tmp_path: Path) -> None:
     from lite_aicli.upstreams import log as log_module
 
@@ -122,7 +126,7 @@ def test_the_log_rotates_to_dot_one_once_it_passes_its_size(tmp_path: Path) -> N
     log.write(entry(status=300))  # the file has passed the size: it moves aside first
     old = (tmp_path / "log.jsonl.1").read_text().splitlines()
     assert [json.loads(line)["status"] for line in old] == [200 + i for i in range(per_file)]
-    assert [e.status for e in read_tail(tmp_path, 10)] == [300]
+    assert _statuses(tmp_path / "log.jsonl") == [300]
     assert stat.S_IMODE((tmp_path / "log.jsonl").stat().st_mode) == 0o600
     for i in range(per_file):
         log.write(entry(status=400 + i))
@@ -137,7 +141,7 @@ def test_two_logs_on_one_dir_rotate_once(tmp_path: Path) -> None:
     first.write(entry(status=202))  # passes the size after this one
     second.write(entry(status=203))  # rotates
     first.write(entry(status=204))  # the new file is small: no second rotation
-    assert [e.status for e in read_tail(tmp_path, 10)] == [203, 204]
+    assert _statuses(tmp_path / "log.jsonl") == [203, 204]
     old = (tmp_path / "log.jsonl.1").read_text()
     assert '"status": 201' in old and '"status": 202' in old
 
@@ -170,3 +174,36 @@ def test_read_tail_reads_from_the_end_not_the_whole_file(
     assert sum(seen) < (tmp_path / "log.jsonl").stat().st_size // 4
     monkeypatch.setattr(log_module, "_read_at", real_read)
     assert [e.status for e in read_tail(tmp_path, 100)] == list(range(200, 250))
+
+
+def test_read_tail_continues_into_the_rotated_file(tmp_path: Path) -> None:
+    """M-4: right after a rotation the current file is short; the tail goes on into .1."""
+    size = len(json.dumps(entry().__dict__, ensure_ascii=False)) * 5 // 2  # two and a half lines
+    log = UsageLog(tmp_path, max_bytes=size)
+    for i in range(4):
+        log.write(entry(status=200 + i))  # 200..202 in the file, 203 rotates them to .1
+    assert (tmp_path / "log.jsonl.1").exists()
+    assert [e.status for e in read_tail(tmp_path, 1)] == [203]
+    assert [e.status for e in read_tail(tmp_path, 3)] == [201, 202, 203]
+    assert [e.status for e in read_tail(tmp_path, 10)] == [200, 201, 202, 203]
+    (tmp_path / "log.jsonl").unlink()
+    assert [e.status for e in read_tail(tmp_path, 2)] == [201, 202]
+
+
+def test_read_tail_joins_the_blocks_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lite_aicli.upstreams import log as log_module
+
+    log = UsageLog(tmp_path)
+    for i in range(20):
+        log.write(entry(status=200 + i))
+    monkeypatch.setattr(log_module, "_BLOCK", 16)
+    joins: list[int] = []
+    real_join = log_module._join
+
+    def counting(blocks: list[bytes]) -> bytes:
+        joins.append(len(blocks))
+        return real_join(blocks)
+
+    monkeypatch.setattr(log_module, "_join", counting)
+    assert [e.status for e in read_tail(tmp_path, 5)] == [215, 216, 217, 218, 219]
+    assert len(joins) == 1 and joins[0] > 10  # many blocks, one join

@@ -1204,3 +1204,217 @@ async def test_a_bare_cr_stream_is_read_line_by_line(tmp_path: Path) -> None:
     env.a.feeds.append(Feed(*chunks, headers=SSE))
     assert await drain(await env.layer.open(body(stream=True))) == chunks
     assert env.store.today().tokens == 9
+
+
+# --- final fix wave round 2 -----------------------------------------------------------------------
+
+
+async def test_a_reservation_with_a_huge_pid_does_not_break_the_layer(tmp_path: Path) -> None:
+    """I-1: os.kill raises OverflowError for pid >= 2**31; such an entry is dropped."""
+    env = Env(tmp_path, config(limits={"daily_tokens": 10_000}))
+    env.state.mkdir()
+    (env.state / "usage.json").write_text(
+        '{"days":{},"reservations":{"k":{"pid":2147483648,"tokens":1,"expires":9e18}}}'
+    )
+    await drain(await env.layer.open(body()))
+    assert len(env.a.calls) == 1
+    assert "k" not in json.loads((env.state / "usage.json").read_text()).get("reservations", {})
+
+
+async def test_finish_never_raises_whatever_the_usage_write_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """I-1: the single end of a reply logs a failed usage write by its type only."""
+    env = Env(tmp_path, config(limits={"daily_tokens": 10_000}))
+    env.a.feeds.append(Feed(b"secret reply"))
+    reply = await env.layer.open(body())
+
+    def broken(self: UsageStore, key: str, *, add_tokens: int) -> Any:
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(UsageStore, "release", broken)
+    with caplog.at_level(logging.WARNING):
+        assert await drain(reply) == [b"secret reply"]
+    assert "RuntimeError" in caplog.text
+    assert "secret" not in caplog.text
+    [line] = read_tail(env.state, 10)  # the log line is still written
+    assert line.status == 200
+    assert env.layer._active["a"] == 0
+
+
+def _cli_layer_with(tmp_path: Path, fq: FakeQuery, limits: dict[str, int]) -> Upstreams:
+    cfg = parse(
+        {
+            "upstreams": {"sub": {"kind": "cli", "driver": "claude", "models": ["m"]}},
+            "limits": limits,
+        }
+    )
+
+    def build(c: UpstreamConfig) -> Upstream:
+        assert isinstance(c, CliUpstreamConfig)
+        runner = ClaudeRunner(query=fq, transport_factory=RecordingTransport)
+        return CliUpstream(c, driver=ClaudeDriver(runner))
+
+    return Upstreams(cfg, state_dir=tmp_path / "s", clock=Clock(at(29)), build=build)
+
+
+def _cli_raw(**extra: Any) -> bytes:
+    request = {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra}
+    return json.dumps(request).encode()
+
+
+def _counted(tmp_path: Path) -> tuple[int, int, bool]:
+    [line] = read_tail(tmp_path / "s", 10)
+    return (
+        UsageStore(tmp_path / "s", Clock(at(29))).today().tokens,
+        line.tokens,
+        line.tokens_estimated,
+    )
+
+
+async def test_a_cli_stream_closed_early_counts_the_usage_so_far(tmp_path: Path) -> None:
+    """I-2: measured 19,510 real tokens counted as 30 before this."""
+    from tests.fakes import message_start, stream_text
+
+    fq = FakeQuery(
+        [
+            init_message("none"),
+            message_start(input_tokens=5, cache_read_input_tokens=19_000),
+            stream_text("He"),
+        ],
+        hang=True,
+    )
+    layer = _cli_layer_with(tmp_path, fq, {})
+    reply = await layer.open(_cli_raw(stream=True))
+    await reply.chunks.__anext__()
+    await reply.aclose()
+    await layer.aclose()
+    stored, logged, estimated = _counted(tmp_path)
+    assert stored == logged == 19_005
+    assert estimated  # not the run's final count
+    assert fq.closed
+
+
+async def test_a_cut_cli_stream_counts_the_usage_so_far(tmp_path: Path) -> None:
+    from tests.fakes import message_start, stream_text
+
+    fq = FakeQuery(
+        [
+            init_message("none"),
+            message_start(input_tokens=5, cache_read_input_tokens=19_000),
+            stream_text("x" * 2000),
+        ],
+        hang=True,
+    )
+    layer = _cli_layer_with(tmp_path, fq, {"max_reply_bytes": 1024})
+    reply = await layer.open(_cli_raw(stream=True))
+    with pytest.raises(OverLimit):
+        await drain(reply)
+    await layer.aclose()
+    assert _counted(tmp_path)[0] == 19_005
+
+
+async def test_a_cli_stream_closed_early_never_counts_less_than_the_estimate(
+    tmp_path: Path,
+) -> None:
+    from tests.fakes import message_start, stream_text
+
+    fq = FakeQuery(
+        [init_message("none"), message_start(input_tokens=1), stream_text("y" * 3000)], hang=True
+    )
+    layer = _cli_layer_with(tmp_path, fq, {})
+    raw = _cli_raw(stream=True)
+    reply = await layer.open(raw)
+    await reply.chunks.__anext__()  # the role chunk: framing only
+    await reply.chunks.__anext__()  # 3000 bytes of text
+    await reply.aclose()
+    await layer.aclose()
+    assert _counted(tmp_path)[0] == estimate_tokens(len(raw) + 3000)  # more than the 1 reported
+
+
+async def test_a_finished_cli_stream_counts_the_results_total(tmp_path: Path) -> None:
+    from claude_agent_sdk import TextBlock
+
+    from tests.fakes import assistant, message_start, result, stream_text
+
+    fq = FakeQuery(
+        [
+            init_message("none"),
+            message_start(input_tokens=5, cache_read_input_tokens=19_000),
+            stream_text("He"),
+            assistant(TextBlock("He")),
+            result(usage={"input_tokens": 30, "output_tokens": 12}),
+        ]
+    )
+    layer = _cli_layer_with(tmp_path, fq, {})
+    await drain(await layer.open(_cli_raw(stream=True)))
+    await layer.aclose()
+    assert _counted(tmp_path) == (42, 42, False)
+
+
+async def test_a_buffered_cli_stream_cancelled_counts_twice_the_body_estimate(
+    tmp_path: Path,
+) -> None:
+    """Nothing of a buffered stream (tools offered) is sent before its run ends: leaving before
+    that cancels a run whose usage is unknown."""
+    fq = FakeQuery([init_message("none")], hang=True)
+    layer = _cli_layer_with(tmp_path, fq, {})
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+    raw = _cli_raw(stream=True, tools=tools)
+    task = asyncio.ensure_future(layer.open(raw))
+    await asyncio.wait_for(fq.started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await layer.aclose()
+    assert _counted(tmp_path) == (
+        2 * estimate_tokens(len(raw)),
+        2 * estimate_tokens(len(raw)),
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (
+            b'{"model":"m1","messages":[],"response_format":{"type":"text","type":"json_object"}}',
+            "the request field `response_format` repeats a key",
+        ),
+        (
+            b'{"model":"m1","messages":[],"response_format":{"Type":"json_object"}}',
+            "the request field `response_format` has a key that differs from `type` only in case",
+        ),
+        (
+            b'{"model":"m1","messages":[],"stream_options":{"include_usage":false,'
+            b'"include_usage":true}}',
+            "the request field `stream_options` repeats a key",
+        ),
+        (
+            b'{"model":"m1","messages":[],"stream_options":{"Include_Usage":true}}',
+            "the request field `stream_options` has a key that differs from `include_usage` "
+            "only in case",
+        ),
+    ],
+    ids=["rf-dup-type", "rf-Type", "so-dup", "so-case"],
+)
+async def test_response_format_and_stream_options_keys_are_checked_too(
+    tmp_path: Path, raw: bytes, message: str
+) -> None:
+    """M-1."""
+    env = Env(tmp_path)
+    with pytest.raises(BadRequest) as info:
+        await env.layer.open(raw)
+    assert info.value.message == message
+    assert env.calls() == 0
+
+
+async def test_other_keys_in_response_format_and_stream_options_pass(tmp_path: Path) -> None:
+    raw = (
+        b'{"model":"m1","messages":[],"stream":true,'
+        b'"response_format":{"type":"json_schema","json_schema":{"a":1,"a":2}},'
+        b'"stream_options":{"include_usage":true,"Other":1,"other":2}}'
+    )
+    env = Env(tmp_path)
+    await drain(await env.layer.open(raw))
+    assert env.a.calls[0][0] == raw

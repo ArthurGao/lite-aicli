@@ -16,6 +16,18 @@ def reply_header_allowed(name: str) -> bool:
     return lowered in REPLY_HEADERS or lowered.startswith("x-llmgw-")
 
 
+@dataclass(frozen=True)
+class ReportedUsage:
+    """An upstream's own count of a reply's tokens.
+
+    `final` False: the run had not finished; `total_tokens` is what it used so far (None when
+    nothing is known yet).
+    """
+
+    total_tokens: int | None
+    final: bool
+
+
 @dataclass
 class UpstreamReply:
     """An upstream's answer: status and headers now, body chunks as they arrive.
@@ -23,15 +35,15 @@ class UpstreamReply:
     `chunks` raises `UpstreamLost` if the upstream breaks after the status. `aclose()` releases
     whatever backs the reply; it is idempotent and safe after the chunks ended or failed.
     One task consumes `chunks` and closes the reply; the two are not safe from several tasks.
-    `usage`, when set, returns the reply's total tokens once the chunks have ended (None when
-    the upstream does not know them): the layer prefers it to what it reads in the body.
+    `usage`, when set, returns the upstream's own count (`ReportedUsage`, or None when it has
+    none): the layer prefers it to what it reads in the body.
     """
 
     status: int
     headers: dict[str, str]
     chunks: AsyncIterator[bytes]
     _close: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
-    usage: Callable[[], int | None] | None = field(default=None, repr=False)
+    usage: Callable[[], ReportedUsage | None] | None = field(default=None, repr=False)
 
     async def aclose(self) -> None:
         close, self._close = self._close, None

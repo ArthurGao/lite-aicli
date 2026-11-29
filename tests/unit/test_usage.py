@@ -454,6 +454,14 @@ def test_a_file_without_reservations_reads_as_none(tmp_path: Path) -> None:
         {"pid": 1, "tokens": 1, "expires": "soon"},
         {"pid": 0, "tokens": 1, "expires": 1e12},
         {"tokens": 1, "expires": 1e12},
+        {"pid": 2**31, "tokens": 1, "expires": 1e12},  # os.kill would raise OverflowError
+        {"pid": 10**30, "tokens": 1, "expires": 1e12},
+        {"pid": -5, "tokens": 1, "expires": 1e12},
+        {"pid": 1, "tokens": 1.0, "expires": 1e12},
+        {"pid": 1, "tokens": 1, "expires": -1.0},
+        {"pid": 1, "tokens": 1, "expires": float("inf")},  # json writes Infinity, reads it back
+        {"pid": 1, "tokens": 1, "expires": float("nan")},
+        {"pid": 1, "tokens": 1, "expires": True},
     ],
 )
 def test_a_corrupt_reservation_entry_is_dropped_not_the_file(
@@ -508,3 +516,27 @@ def test_two_stores_racing_reserve_never_pass_the_limit(tmp_path: Path) -> None:
         t.join()
     assert granted.count(True) == 10
     assert stores[0].reserved_tokens() == 100
+
+
+@pytest.mark.parametrize("error", [OverflowError, ValueError])
+def test_pid_alive_is_false_for_a_pid_the_os_cannot_take(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    def kill(pid: int, sig: int) -> None:
+        raise error
+
+    monkeypatch.setattr(os, "kill", kill)
+    assert usage.pid_alive(4242) is False
+    monkeypatch.undo()
+    assert usage.pid_alive(2**31) is False  # the real os.kill raises OverflowError here
+
+
+def test_the_next_write_rewrites_the_file_without_the_bad_entry(tmp_path: Path) -> None:
+    raw = '{"days":{},"reservations":{"k":{"pid":2147483648,"tokens":1,"expires":9e18}}}'
+    (tmp_path / "usage.json").write_text(raw)
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.reserved_tokens() == 0
+    assert (tmp_path / "usage.json").read_text() == raw  # a read changes nothing
+    assert store.reserve(key="a", tokens=1, limit=10, ttl_s=60.0)
+    assert set(_file(tmp_path)["reservations"]) == {"a"}
+    assert not [p for p in tmp_path.iterdir() if "corrupt" in p.name]

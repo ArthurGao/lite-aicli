@@ -48,14 +48,20 @@ class ReservationSnapshot:
     reservations: dict[str, int] = field(default_factory=dict)
 
 
+_PID_MAX = 2**31 - 1  # os.kill raises OverflowError past a C int
+
+
 def pid_alive(pid: int) -> bool:
-    """Whether process `pid` exists; one we may not signal still exists."""
+    """Whether process `pid` exists; one we may not signal still exists, and a pid the OS cannot
+    take (OverflowError, ValueError) does not."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    except (OverflowError, ValueError):
+        return False
     return True
 
 
@@ -119,11 +125,13 @@ def _parse_reservations(raw: object) -> dict[str, _Reservation]:
         if not isinstance(entry, dict):
             continue
         pid, tokens, expires = entry.get("pid"), entry.get("tokens"), entry.get("expires")
-        if type(pid) is not int or pid <= 0 or type(tokens) is not int or tokens < 0:
+        if type(pid) is not int or not 1 <= pid <= _PID_MAX:
             continue
-        if not isinstance(expires, int | float) or isinstance(expires, bool):
+        if type(tokens) is not int or tokens < 0:
             continue
-        if not math.isfinite(expires):
+        if isinstance(expires, bool) or not isinstance(expires, int | float):
+            continue
+        if not math.isfinite(expires) or expires < 0:
             continue
         out[str(key)] = _Reservation(pid, tokens, float(expires))
     return out

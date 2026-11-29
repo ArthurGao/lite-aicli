@@ -218,9 +218,14 @@ class ClaudeRunner:
         schema: dict[str, Any] | None = None,
         tools: Sequence[ToolSpec] = (),
         partial: bool = False,
+        on_usage: Callable[[dict[str, int]], None] | None = None,
     ) -> AsyncGenerator[TextDelta | RunResult, None]:
         """Zero or more TextDelta (only when partial), then exactly one RunResult, or raises
-        DriverError. Closing it early or cancelling its consumer stops the CLI and cleans up."""
+        DriverError. Closing it early or cancelling its consumer stops the CLI and cleans up.
+
+        With `partial`, `on_usage` is called with the run's Messages-API usage so far (summed
+        over its messages) each time a partial `message_start` or `message_delta` event changes it.
+        """
         async with self._slots:  # held for the generator's whole life
             cwd = await anyio.to_thread.run_sync(tempfile.mkdtemp, "", "liteaicli-claude-")
             try:
@@ -242,6 +247,8 @@ class ClaudeRunner:
                         if message is None:
                             break
                         delta = reader.read(message)
+                        if reader.usage_changed and on_usage is not None:
+                            on_usage(reader.usage_so_far())
                         if delta is not None and partial:
                             yield delta
                     yield reader.finish()
@@ -328,6 +335,9 @@ class _Reader:
         self._calls: list[ToolCall] = []
         self._final: ResultMessage | None = None
         self._signed_in = False  # set once the init message reported the subscription
+        self._usage_done = dict.fromkeys(_USAGE_KEYS, 0)  # messages already ended
+        self._usage_now = dict.fromkeys(_USAGE_KEYS, 0)  # the message being streamed
+        self.usage_changed = False  # whether the last `read` changed `usage_so_far`
 
     def read(self, message: Message) -> TextDelta | None:
         if isinstance(message, SystemMessage) and message.subtype == "init":
@@ -339,7 +349,9 @@ class _Reader:
         ):
             # The billing lock is passed before anything is yielded or accepted.
             raise _billing(_NOT_CONFIRMED)
+        self.usage_changed = False
         if isinstance(message, StreamEvent):
+            self.usage_changed = self._track_usage(message.event)
             return _text_delta(message.event)
         elif isinstance(message, AssistantMessage):
             if message.error is not None:
@@ -359,6 +371,30 @@ class _Reader:
             self._final = message
         return None
 
+    def usage_so_far(self) -> dict[str, int]:
+        return {k: self._usage_done[k] + self._usage_now[k] for k in _USAGE_KEYS}
+
+    def _track_usage(self, event: dict[str, Any]) -> bool:
+        """Reads a raw Messages-API stream event's usage (verified in the bundled CLI 2.1.310's
+        stream accumulator): `message_start.message.usage` opens a message with its prompt side,
+        `message_delta.usage` replaces the counts it carries (`output_tokens` is cumulative)."""
+        kind = event.get("type")
+        if kind == "message_start":
+            message = event.get("message")
+            usage = message.get("usage") if isinstance(message, dict) else None
+            for k in _USAGE_KEYS:
+                self._usage_done[k] += self._usage_now[k]
+            self._usage_now = dict.fromkeys(_USAGE_KEYS, 0)
+        elif kind == "message_delta":
+            usage = event.get("usage")
+        else:
+            return False
+        if isinstance(usage, dict):
+            for k in _USAGE_KEYS:
+                if usage.get(k) is not None:
+                    self._usage_now[k] = token_count(usage[k])
+        return True
+
     def finish(self) -> RunResult:
         final = self._final
         if final is None:
@@ -377,6 +413,24 @@ class _Reader:
         # With output_format set, the CLI answers through its own StructuredOutput tool and the
         # result arrives in ResultMessage.structured_output (claude-agent-sdk 0.2.174).
         return self._structured and block.name == STRUCTURED_OUTPUT_TOOL
+
+
+_USAGE_KEYS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+)
+
+
+def token_count(value: object) -> int:
+    """A count from an event, or 0 for anything that is not one (a float with an integral value
+    counts; a bool, a negative number, NaN or infinity does not)."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
 
 
 def _text_delta(event: dict[str, Any]) -> TextDelta | None:

@@ -93,20 +93,33 @@ def _total_tokens(obj: Any) -> int | None:
     return total
 
 
-# Top-level keys the layer or an upstream reads: a key equal to one of these after casefold() but
-# not exactly it would mean different things to different JSON readers, so it is refused.
+# Keys the layer or an upstream reads, at the top level and inside two of its objects: a key equal
+# to one of these after casefold() but not exactly it would mean different things to different
+# JSON readers, so it is refused, as is a repeated key in those objects.
 _READ_KEYS = ("model", "tools", "stream", "stream_options", "response_format", "messages")
-_FOLDED_READ_KEYS = {k.casefold(): k for k in _READ_KEYS}
+_NESTED_READ_KEYS = {"response_format": ("type",), "stream_options": ("include_usage",)}
+
+
+def _ambiguous(pairs: list[tuple[str, Any]], read: tuple[str, ...]) -> str | None:
+    """Why these keys are ambiguous ("repeats" or the read key a variant shadows), or None."""
+    if len({k for k, _ in pairs}) != len(pairs):
+        return "repeats"
+    folded = {k.casefold(): k for k in read}
+    for key, _ in pairs:
+        name = folded.get(key.casefold())
+        if name is not None and key != name:
+            return name
+    return None
 
 
 def _parse_body(body: bytes) -> dict[str, Any]:
-    """The request as a JSON object whose top-level keys are unique and unambiguous."""
-    last: list[tuple[str, Any]] = []
+    """The request as a JSON object whose read keys are unique and unambiguous."""
+    pairs_of: dict[int, list[tuple[str, Any]]] = {}  # id of each parsed object -> its pairs
 
     def pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        nonlocal last
-        last = pairs  # objects close inner first: the top-level object's pairs come last
-        return dict(pairs)
+        obj = dict(pairs)
+        pairs_of[id(obj)] = pairs  # the objects looked up stay alive, so their ids stay theirs
+        return obj
 
     try:
         parsed = json.loads(body, object_pairs_hook=pairs_hook)
@@ -114,13 +127,23 @@ def _parse_body(body: bytes) -> dict[str, Any]:
         raise BadRequest("the request body is not valid JSON") from None
     if not isinstance(parsed, dict):
         raise BadRequest("the request body must be a JSON object")
-    if len(parsed) != len(last):
+    problem = _ambiguous(pairs_of[id(parsed)], _READ_KEYS)
+    if problem == "repeats":
         raise BadRequest("the request body repeats a top-level key")
-    for key in parsed:
-        name = _FOLDED_READ_KEYS.get(key.casefold())
-        if name is not None and key != name:
+    if problem is not None:
+        raise BadRequest(
+            f"the request body has a top-level key that differs from `{problem}` only in case"
+        )
+    for field, read in _NESTED_READ_KEYS.items():
+        value = parsed.get(field)
+        if not isinstance(value, dict):
+            continue
+        problem = _ambiguous(pairs_of[id(value)], read)
+        if problem == "repeats":
+            raise BadRequest(f"the request field `{field}` repeats a key")
+        if problem is not None:
             raise BadRequest(
-                f"the request body has a top-level key that differs from `{name}` only in case"
+                f"the request field `{field}` has a key that differs from `{problem}` only in case"
             )
     return parsed
 
@@ -402,6 +425,11 @@ class Upstreams:
         try:
             inner = await up.open(body, parsed)
         except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                # The caller left before a reply: a run may have started and its usage is
+                # unknown (a buffered cli stream - tools or a schema - sends nothing before its
+                # run ends, so leaving early always ends here), so the body counts twice.
+                flight.estimate += estimate_tokens(len(body))
             flight.status = _error_status(exc)
             self._finish(flight, None, _error_type(exc), b"")
             raise
@@ -430,7 +458,7 @@ class Upstreams:
                 self._usage.release(flight.key, add_tokens=tokens)
             else:
                 self._usage.add(tokens=tokens)
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # the single end never raises; the type only, never the text
             _log.warning(
                 "could not add %d tokens to the usage file in %s (%s)",
                 tokens,
@@ -453,8 +481,10 @@ class Upstreams:
         )
         try:
             self._log.write(entry)
-        except OSError as exc:
-            _log.warning("could not write the request log in %s (%s)", self._state_dir, exc.errno)
+        except Exception as exc:
+            _log.warning(
+                "could not write the request log in %s (%s)", self._state_dir, type(exc).__name__
+            )
 
     def _tokens_reached(self, flight: _Flight) -> bool:
         """Whether the day's tokens, other processes' reservations and this process's flights
@@ -527,13 +557,23 @@ class _Wrapped:
                 _log.warning("closing an upstream reply failed (%s)", type(exc).__name__)
 
     def _reported(self) -> int | None:
-        """The reply's total tokens: the upstream's own count, else what the body reported."""
-        if self._flight.status >= 400:
+        """The reply's total tokens: the upstream's own count, else what the body reported.
+
+        For a run that had not finished (closed early, cut, cancelled), None after raising the
+        flight's estimate to what the run used so far, when that is more.
+        """
+        flight = self._flight
+        if flight.status >= 400:
             return None
-        if self._inner.usage is not None:
-            total = self._inner.usage()
-            if type(total) is int and total >= 0:
-                return total
+        own = self._inner.usage() if self._inner.usage is not None else None
+        if own is not None:
+            total = own.total_tokens
+            known = total if type(total) is int and total >= 0 else None
+            if not own.final:
+                flight.estimate = max(flight.estimate, known or 0)
+                return None
+            if known is not None:
+                return known
         return self._scan.total()
 
     def _end(self, error: str | None) -> None:

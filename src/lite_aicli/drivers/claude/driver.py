@@ -13,7 +13,13 @@ from typing import Any
 
 from lite_aicli.drivers.base import DriverError, StreamUsage
 from lite_aicli.drivers.claude.prompt import only_closing_tags, to_sdk_prompt, written_calls
-from lite_aicli.drivers.claude.runner import ClaudeRunner, RunResult, TextDelta, host_tool_name
+from lite_aicli.drivers.claude.runner import (
+    ClaudeRunner,
+    RunResult,
+    TextDelta,
+    host_tool_name,
+    token_count,
+)
 from lite_aicli.drivers.wire import (
     ChatRequest,
     ToolCall,
@@ -40,28 +46,15 @@ FINISH_REASONS = {
 def openai_usage(raw: Mapping[str, Any]) -> dict[str, int]:
     """Messages-API usage -> OpenAI usage; the prompt side counts cache writes and reads."""
     prompt = sum(
-        _count(raw.get(key))
+        token_count(raw.get(key))
         for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     )
-    completion_tokens = _count(raw.get("output_tokens"))
+    completion_tokens = token_count(raw.get("output_tokens"))
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt + completion_tokens,
     }
-
-
-def _count(value: object) -> int:
-    """A token count, or 0 for anything that is not one: a finished reply must not fail on it.
-
-    A float with an integral value (JSON may carry 12.0) counts; a bool, a string, a negative
-    number, NaN or infinity does not.
-    """
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return 0
-    return max(value, 0)
 
 
 def read_back_written_calls(
@@ -154,8 +147,9 @@ class ClaudeDriver:
 
         A DriverError from the run propagates after any chunks already sent; no final chunk
         follows a failed run. The runner's generator is closed on every exit. `usage`, when
-        given, receives the run's total tokens once the run has finished (the wire output is
-        the same with or without it).
+        given, is kept current: the total so far from the partial usage events (plain text
+        only; a buffered run sends none), then the run's own total once it finished (the wire
+        output is the same with or without it).
         """
         parsed = parse_request(request)  # first statement: a bad request yields nothing
         reply_id = f"chatcmpl-{self._new_id()}"
@@ -172,12 +166,18 @@ class ClaudeDriver:
         role = make_chunk({"role": "assistant", "content": ""})
         if incremental:
             yield role  # buffered replies send it only once the run has finished
+
+        def seen(raw: Mapping[str, Any]) -> None:
+            if usage is not None:
+                usage.total_tokens = openai_usage(raw)["total_tokens"]
+
         events = self._runner.events(
             to_sdk_prompt(parsed),
             parsed.model,
             schema=parsed.schema,
             tools=parsed.tools,
             partial=incremental,
+            on_usage=seen if usage is not None else None,
         )
         async with contextlib.aclosing(events):
             async for item in events:
@@ -189,7 +189,7 @@ class ClaudeDriver:
         assert final is not None  # events() ends with a RunResult or raises
         run_usage = openai_usage(final.usage)
         if usage is not None:
-            usage.total_tokens = run_usage["total_tokens"]
+            usage.total_tokens, usage.final = run_usage["total_tokens"], True
         text, calls, finish = self._reply(parsed, final)
         if not incremental:
             yield role

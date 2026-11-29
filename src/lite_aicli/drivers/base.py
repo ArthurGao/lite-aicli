@@ -22,12 +22,15 @@ class DriverError(Exception):
 
 @dataclass
 class StreamUsage:
-    """Filled in by `Driver.stream` once its run has finished: the run's total tokens.
+    """Kept current by `Driver.stream`: the run's total tokens so far, and whether it finished.
 
-    It is set whether or not the request asked for a usage chunk, before the final chunk.
+    While the run streams, `total_tokens` is what its partial events reported so far (None until
+    the first one); once the run has finished it is the run's own total and `final` is True,
+    whether or not the request asked for a usage chunk, before the final chunk.
     """
 
     total_tokens: int | None = None
+    final: bool = False
 
 
 class Driver(Protocol):

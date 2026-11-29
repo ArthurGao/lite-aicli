@@ -142,3 +142,18 @@ def stream_text(text: str) -> StreamEvent:
         "delta": {"type": "text_delta", "text": text},
     }
     return StreamEvent(uuid="u", session_id="s", event=event)
+
+
+def message_start(**usage: int) -> StreamEvent:
+    """The partial event that opens one API message; its usage holds the prompt side."""
+    event = {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant", "usage": usage},
+    }
+    return StreamEvent(uuid="u", session_id="s", event=event)
+
+
+def message_delta(**usage: int) -> StreamEvent:
+    """The partial event near a message's end; `output_tokens` is cumulative for the message."""
+    event = {"type": "message_delta", "delta": {"stop_reason": None}, "usage": usage}
+    return StreamEvent(uuid="u", session_id="s", event=event)

@@ -14,7 +14,7 @@ from claude_agent_sdk import TextBlock
 from lite_aicli.drivers.base import StreamUsage
 from lite_aicli.drivers.claude.driver import ClaudeDriver
 from lite_aicli.drivers.claude.runner import ClaudeRunner
-from lite_aicli.upstreams.base import Upstream, UpstreamReply, reply_header_allowed
+from lite_aicli.upstreams.base import ReportedUsage, Upstream, UpstreamReply, reply_header_allowed
 from lite_aicli.upstreams.cli import CliUpstream
 from lite_aicli.upstreams.config import CliUpstreamConfig
 from lite_aicli.upstreams.errors import ConfigError, UpstreamLost
@@ -23,6 +23,8 @@ from tests.fakes import (
     RecordingTransport,
     assistant,
     init_message,
+    message_delta,
+    message_start,
     result,
     stream_text,
 )
@@ -370,9 +372,9 @@ async def test_a_stream_reports_the_runs_total_out_of_band() -> None:
     fq = FakeQuery([INIT, stream_text("He"), assistant(TextBlock("He")), result()])
     reply = await open_(upstream(fq), request(stream=True))
     assert reply.usage is not None
-    assert reply.usage() is None  # not known before the run has finished
+    assert reply.usage() == ReportedUsage(None, final=False)  # no partial usage event yet
     chunks = await drain(reply)
-    assert reply.usage() == 15
+    assert reply.usage() == ReportedUsage(15, final=True)
     assert b"usage" not in b"".join(chunks)  # the wire is unchanged: no usage chunk was asked for
 
 
@@ -431,3 +433,47 @@ def test_the_runner_gets_max_concurrency_and_timeout_s_from_the_config(
     CliUpstream(cfg)
     [options] = made
     assert (options.max_concurrency, options.timeout_s) == (3, 12.5)
+
+
+async def test_partial_usage_events_keep_the_reported_usage_current() -> None:
+    """I-2: message_start gives the prompt side, message_delta the cumulative output."""
+    fq = FakeQuery(
+        [
+            INIT,
+            message_start(input_tokens=10, cache_read_input_tokens=100, output_tokens=1),
+            stream_text("He"),
+            message_delta(output_tokens=5),
+            message_delta(output_tokens=9),
+            message_start(input_tokens=20, cache_creation_input_tokens=7, output_tokens=1),
+        ],
+        hang=True,
+    )
+    reply = await open_(upstream(fq), request(stream=True))
+    assert reply.usage is not None
+    await reply.chunks.__anext__()  # the role chunk
+    await reply.chunks.__anext__()  # "He": message_start was read before it
+    assert reply.usage() == ReportedUsage(111, final=False)
+    task = asyncio.ensure_future(reply.chunks.__anext__())  # the run reads on, then hangs
+    for _ in range(100):
+        await asyncio.sleep(0)
+    assert reply.usage() == ReportedUsage(119 + 28, final=False)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await reply.aclose()
+
+
+async def test_the_final_result_overwrites_the_partial_usage() -> None:
+    fq = FakeQuery(
+        [
+            INIT,
+            message_start(input_tokens=10, cache_read_input_tokens=19_000),
+            stream_text("He"),
+            assistant(TextBlock("He")),
+            result(usage={"input_tokens": 30, "output_tokens": 12}),
+        ]
+    )
+    reply = await open_(upstream(fq), request(stream=True))
+    assert reply.usage is not None
+    await drain(reply)
+    assert reply.usage() == ReportedUsage(42, final=True)

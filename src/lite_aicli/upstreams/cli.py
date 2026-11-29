@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from lite_aicli.drivers.base import Driver, DriverError, StreamUsage
 from lite_aicli.drivers.wire import compact_json
-from lite_aicli.upstreams.base import IGNORED_HEADER, UpstreamReply
+from lite_aicli.upstreams.base import IGNORED_HEADER, ReportedUsage, UpstreamReply
 from lite_aicli.upstreams.config import CliUpstreamConfig
 from lite_aicli.upstreams.errors import ConfigError, UpstreamLost, error_body
 from lite_aicli.upstreams.sse import DATA, DONE
@@ -154,7 +154,7 @@ class CliUpstream:
             self._headers("text/event-stream", parsed),
             self._chunks(gen, held),
             gen.aclose,
-            usage=lambda: usage.total_tokens,
+            usage=lambda: ReportedUsage(usage.total_tokens, usage.final),
         )
 
     async def _chunks(

@@ -3,11 +3,16 @@
 It can spend the user's subscription, so every request passes the guards before routing and before
 its body is read: Host (a loopback name with this port; against DNS rebinding) → no `Origin` and
 no cross-site `Sec-Fetch-Site` (no browser page is a caller) → `OPTIONS` is 405 (no CORS, ever) →
-the local token when one is set → the body, read with a running 8 MiB limit. Only then a route.
+the local token when one is set → a POST must be `Content-Type: application/json` (415) → the
+`Content-Length` must be one number (400) of at most 8 MiB (413) → the body, read with a running
+8 MiB limit (413) within `BODY_TIMEOUT_S` (408). Only then a route.
 
-A reply is passed through as it arrives. When it breaks off after the response started, the app
-raises, so the server drops the connection: a truncated reply never looks complete. Every reply the
-layer opens is closed in a `finally` (normal end, client disconnect, error).
+An event stream is passed through as it arrives; any other reply is held whole first (the layer
+bounds it), so its failures are clean error replies. When a stream breaks off after the response
+started, the app raises, so the server drops the connection: a truncated reply never looks
+complete (uvicorn's traceback for it is filtered out; one warning line is logged here). Every
+reply the layer opens is closed in a `finally` (normal end, client disconnect, error); the
+disconnect watcher runs from before `open`, so a client that leaves cancels a pending call too.
 
 Verified against Starlette 1.10.0 (`Route` treats a non-function endpoint as an ASGI app; the
 router raises `HTTPException` 404/405 when `scope["app"]` is set; `Router.redirect_slashes`) and

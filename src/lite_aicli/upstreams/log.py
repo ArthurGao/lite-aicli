@@ -91,34 +91,58 @@ def _read_at(fd: int, size: int, offset: int) -> bytes:
     return os.pread(fd, size, offset)
 
 
+def _join(blocks: list[bytes]) -> bytes:
+    return b"".join(reversed(blocks))  # read last block first
+
+
 def read_tail(state_dir: Path, n: int) -> list[LogEntry]:
     """The last `n` valid entries, oldest first; lines that are not entries are skipped.
 
-    The file is read backwards in blocks, only as far as the `n` entries need.
+    Each file is read backwards in blocks, only as far as the `n` entries need; when `log.jsonl`
+    holds fewer (just after a rotation), the rest come from `log.jsonl.1`.
     """
     if n <= 0:
         return []
+    found: list[LogEntry] = []  # newest first
+    for name in (_FILE, _FILE + ".1"):
+        found += _tail(state_dir / name, n - len(found))
+        if len(found) >= n:
+            break
+    return found[::-1]
+
+
+def _tail(path: Path, n: int) -> list[LogEntry]:
+    """Up to `n` valid entries from the end of `path`, newest first."""
     try:
-        fd = os.open(state_dir / _FILE, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY)
     except FileNotFoundError:
         return []
     found: list[LogEntry] = []
     try:
         end = os.fstat(fd).st_size
-        partial = b""  # the start of the earliest line read so far, completed by the next block
-        while len(found) < n and end > 0:
-            start = max(0, end - _BLOCK)
-            block = _read_at(fd, end - start, start) + partial
-            end = start
-            lines = block.split(b"\n")
-            partial = lines.pop(0) if start > 0 else b""
+        blocks: list[bytes] = []
+        newlines = 0
+        wanted = n  # line ends to read past: n lines need n + 1 of them, unless at the start
+        while True:
+            while end > 0 and newlines <= wanted:
+                start = max(0, end - _BLOCK)
+                block = _read_at(fd, end - start, start)
+                blocks.append(block)
+                newlines += block.count(b"\n")
+                end = start
+            lines = _join(blocks).split(b"\n")
+            if end > 0:
+                lines = lines[1:]  # the first may start before what was read
+            found = []
             for raw in reversed(lines):
                 if len(found) >= n:
                     break
                 _take(raw, found)
+            if len(found) >= n or end == 0:
+                return found
+            wanted = newlines + (n - len(found))  # lines that were not entries: read further
     finally:
         os.close(fd)
-    return found[::-1]
 
 
 def _take(raw: bytes, found: list[LogEntry]) -> None:
