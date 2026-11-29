@@ -24,12 +24,11 @@ If a change must contradict the design, update the design in the same change and
 
 ## Current stage
 
-**S0 done 2026-11-29**: repository, design, agent guides, project KB, workspace registration (ports 8760 / 8761).
-**L0 done 2026-11-29**: the Claude driver — `drivers/wire.py`, `drivers/claude/{prompt,runner,driver}.py`
-(design §5.4); 301 tests on a fake SDK; `/simplify`, a Codex review and a whole-branch review handled (design
-§14 stage records, with the list of what only a real CLI run can prove). The driver is not usable by itself
-yet: configuration, the model list, caps and the local entrance are L1. Nothing has run against the real CLI
-(L2, owner-run). Next: L1 (design §14).
+**S0 done 2026-11-29**; **L0 done 2026-11-29** (the Claude driver; a live probe on the owner's subscription);
+**L1 done 2026-11-30**: the upstream layer (model list, features, concurrency, daily caps shared across
+processes, local log), the `http` and `cli` upstreams, `Local`, `liteaicli serve` (127.0.0.1:8761), `status`,
+`doctor`; 992 tests on fakes (design §14 stage records, with the L2 live checklist). Next: L2 (release wheel,
+README guide, the live checklist).
 
 ## Rules
 
@@ -84,7 +83,6 @@ httpx, typer; extra `claude`: claude-agent-sdk; extras `serve` and `hub`: starle
 
 ## Commands
 
-(`liteaicli` commands arrive with L1 and later stages; the first two lines work today.)
 
 ```
 uv sync --all-extras                            # once

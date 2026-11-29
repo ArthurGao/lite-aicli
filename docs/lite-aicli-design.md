@@ -1,10 +1,11 @@
 # lite-aicli design document
 
-**Status: L0 done (2026-11-29): the Claude driver (one chat-completions request → one run of the official CLI
-as a plain model call → one reply or a stream of chunks), proved on a fake SDK only; nothing has run against
-the real CLI yet (that is L2, §14). S0 done the same day. Next: L1, the upstream layer and the local entrance.
-Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a personal learning web app that
-brings its own LLM layer (host A below, §12).**
+**Status: L1 done (2026-11-30): the upstream layer (configuration, model list, features, concurrency, daily
+caps shared across processes, local log), the `http` and `cli` upstreams, and the local entrance (`Local` and
+`liteaicli serve` on 127.0.0.1:8761), plus `liteaicli status` and `doctor`; 992 tests on fakes. L0 done
+2026-11-29 (the Claude driver), and a seven-call live probe on the owner's subscription. Next: L2 (release
+wheel, README guide, the live checklist in §14). Repository github.com/ArthurGao/lite-aicli (public, §0). The
+first host is a personal learning web app that brings its own LLM layer (host A below, §12).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
 ## 0. Decision log
@@ -326,6 +327,13 @@ host is loopback; an `http` upstream's `base_url` must resolve to a loopback add
 request, against the address actually connected to); `models` must not be empty (there is no "all"); unknown
 keys are errors.
 
+**As built in L1.** Further refusals, each a `ConfigError` naming its key: wrong value types anywhere
+(a bool is not an int), non-finite or overflowing numbers, malformed URLs (bad IPv6 literal, a port outside
+1..65535), userinfo in `base_url` or `hub`, a query or fragment in `base_url`, a `base_url` ending in `/v1`
+("base_url is the server root; /v1 is added"), a file that is not UTF-8. `localhost` is the only host name
+accepted; IPv4-mapped loopback (`::ffff:127.0.0.1`) counts as loopback. `liteaicli doctor` warns when no daily
+cap is set.
+
 ### 5.3 The `http` upstream
 
 For Ollama, or a user who already runs an OpenAI-compatible gateway on their computer. For a request it:
@@ -340,6 +348,14 @@ For Ollama, or a user who already runs an OpenAI-compatible gateway on their com
    chunks as they arrive.
 
 The connector follows no redirects and makes no request to any address but the configured loopback one.
+
+**As built in L1.** The client is built with `trust_env=False` (no proxy settings from the environment), a
+cookie jar that keeps nothing (a `Set-Cookie` from the upstream would otherwise be replayed to every later
+request, one upstream serving every caller), no default headers, and `Accept-Encoding: identity`; a reply
+with any other `Content-Encoding` is refused (502). The host is resolved inside the status timeout and the
+request goes to the resolved literal address (TLS uses the configured name for SNI). An API key that is not
+printable ASCII is refused naming its variable, never its value. A stream that goes silent holds its slot
+for as long as the client waits (`read` has no timeout, by design: answers can be long).
 
 ### 5.4 The `cli` upstream and its drivers
 
@@ -475,6 +491,34 @@ from the installed version when the stage starts.
 
 These limits protect the user from the host; the subscription's own limits still apply underneath.
 
+**As built in L1.**
+- *What a reply costs.* Reported usage replaces the estimate when it comes from a `cli` upstream (the driver
+  reads it from the run itself, out of band, so a stream without `stream_options.include_usage` is counted
+  by the real total; an unfinished run — closed early, cut, cancelled — counts `max(estimate, usage so far)`,
+  the driver keeping usage current from the stream's `message_start` / `message_delta` events). From an
+  `http` upstream a reported total of 0 is treated as missing. The running estimate of a streamed reply
+  counts the text it carries — every string value in each `data:` event except framing keys (`id`,
+  `object`, `model`, `role`, `finish_reason`, `type`, `system_fingerprint`, `index`) — not its framing, which
+  is 30–60× larger; an unparsable or over-long line counts its raw bytes. A request is refused at arrival when
+  today's total plus every live reservation plus its own body estimate reaches `daily_tokens`.
+- *Across processes.* Every entrance that shares a state dir shares the caps: requests are checked and
+  counted under one lock; tokens are held as locked **reservations** in `usage.json` (one per request in
+  flight: process id, tokens so far, expiry), refreshed every 250 ms while a reply runs, released with the
+  final total in the same write, and dropped as stale when the process is gone or the expiry
+  (`timeout_s` + 60 s) has passed. Two concurrent streams in two processes can pass the token cap by about
+  half a second of output. Malformed reservation entries are dropped, never fatal. `Busy` is per process.
+- *Strict keys.* A request with a duplicate top-level key, or a key that only differs in case from `model`,
+  `messages`, `tools`, `stream`, `stream_options` or `response_format` (or inside `response_format` /
+  `stream_options`), is a 400: a lenient upstream (Go's decoder folds case) could otherwise run a model or a
+  feature the checks never saw.
+- *Edges.* A `timeout_s` above about two hours outlives its reservation (capped at 2 h), so other processes
+  stop seeing a call that runs longer. Each flight rewrites the usage file every 250 ms with fsync on the event
+  loop. A reply that ends after midnight counts on the new day; a non-streamed reply that crosses the cap
+  is withheld although it was paid for; the usage file and log are fsynced, `usage.json` is never left
+  zero-length, and `log.jsonl` rotates at 10 MiB to `log.jsonl.1`. Cut and cancelled replies are logged with
+  the status already sent and an error type (`liteaicli_over_limit`, `closed`, `cancelled`; 499 when cancelled
+  before a reply).
+
 ### 5.6 The local entrance
 
 For an app on the same computer. No connector, no hub, no pairing token.
@@ -513,6 +557,20 @@ The endpoint can spend the user's subscription, so:
   not a caller this endpoint serves (§9 covers that case, with pairing, when it is built).
 
 The limits, the model list and the log are the upstream layer's (§5.5), the same as through the connector.
+
+**As built in L1.** Guard order, before any route and before the body is read: `Host` exactly one of the
+three loopback forms with the configured port (421); any `Origin`, or `Sec-Fetch-Site` other than `none` /
+`same-origin` (403); `OPTIONS` (405); the token when set (401, `WWW-Authenticate: Bearer`, compared in
+constant time); `Content-Type` must be `application/json` (415 — a form post cannot skip a preflight);
+`Content-Length` and a running 8 MiB limit (413); the body read within 30 s (408). `run()` binds only
+`127.0.0.1` or `::1` on a port in 1..65535 (no `localhost`, no flag), with uvicorn's proxy headers and
+`server` header off, `limit_concurrency=64`, keep-alive 5 s. A non-SSE reply is read whole before the response
+starts, so any failure is a clean status; a stream starts at its first non-empty chunk, and a plain-text `cli`
+stream holds its role chunk until the first content, so a refusal before the first token (a quota 429) is a
+status reply, not a 200 that breaks; a failure after the start aborts the connection (no `[DONE]`). A client
+that leaves at any point — while the upstream call is still opening, too — cancels it. No response carries
+CORS or `server` headers. `Local` exposes `last_ignored` (the settings the CLI could not apply) and raises
+`UpstreamError` for any status outside 2xx.
 
 ## 6. Hub
 
@@ -937,6 +995,48 @@ were handled.)
   context of its own; with tools or a schema about 1,050–1,250. Not yet proven: that user-level hooks, MCP
   servers and plugins are not loaded (the marker test needs a change to the owner's user settings; not done
   without asking), and that `usage` is the sum over turns.
+
+- **L1 (2026-11-30)**: the upstream layer and the local entrance, from the plan
+  `docs/superpowers/plans/2026-11-29-l1-upstreams-local.md`. Built: `upstreams/{errors,config,usage,log,base,
+  sse,http,cli,layer}.py`, `local/{library,server}.py`, `cli.py`, `doctor.py`. 992 tests (fakes; real uvicorn on
+  loopback for the server and an `openai` SDK contract test), ruff, mypy strict and `pytest -W error` clean.
+  Eight tasks, each built by one subagent and reviewed by another; almost every review drove a fix round, most
+  through adversarial probes. Close-out: `/simplify`, a Codex review, a whole-branch review on the most
+  capable model, and a fix wave in three rounds.
+
+  **Rule → test** (`tests/unit/` unless named): configuration rules → `test_upstream_config.py` (one test per
+  rule, the exact key asserted); usage store, crash safety, cross-process counting and reservations →
+  `test_usage.py`; log and rotation → `test_upstream_log.py`; http upstream (loopback literal, no redirects, no
+  proxy env, no cookies, the key, identity encoding, timeouts) → `test_http_upstream.py`; cli upstream (bytes,
+  status replies, held role chunk, out-of-band usage, missing extra) → `test_cli_upstream.py`; the layer
+  (routing, strict keys, features, caps at arrival and mid-stream, reservations across two layers, Busy, the
+  one end of a request, usage rules, the log line) → `test_layer.py`; `Local` → `test_local.py`; `serve`
+  guards and streaming → `test_local_server.py`, `tests/contract/test_serve_openai_sdk.py`; CLI and doctor →
+  `test_cli.py`, `test_doctor.py`; SSE splitting → `test_sse.py`; layering → `test_layers.py`.
+
+  **What the reviews found and what was done** (each fixed with a test that failed first): configuration
+  values that escaped as raw exceptions (bad IPv6, non-UTF-8 file, huge or non-finite timeouts); a negative
+  usage delta that reset every day's count, and no fsync before the rename; an http client cookie jar that
+  replayed an upstream's `Set-Cookie` to every caller (Critical), and an API key echoed in an encoding error;
+  `NaN`/`Infinity`/`1e999` accepted in or emitted as JSON; the token estimate counting SSE framing (30–60×
+  too high), then a field list that counted only three fields (a `reasoning` or `refusal` stream passed the cap
+  at ~0 tokens); a reported usage of 0 from an http upstream trusted; doctor running the signed-in CLI in the
+  shared `/tmp`. Whole-branch: the token cap was per process (Codex) → shared reservations; a cli stream
+  counted by estimate unless the caller asked for usage → out of band, then (round 2) an unfinished run
+  counted only its bytes (19,510 real vs 30) → usage kept current from the stream; a client leaving during
+  `open` went unnoticed; `{"model":…,"Model":…}` and other case variants sidestepped the model list for a Go
+  upstream → 400; a quota refusal before the first token arrived as 200 + a cut (this reversed the Task 4
+  ruling); a reservation with a pid ≥ 2³¹ or an expiry written as a 400-digit integer made every request a
+  500 (rounds 2 and 3). Rejected or left: listed in §5.5's "Edges" and the ledger's deferred items — per-process
+  `Busy`, text under framing keys, per-flight file writes on the event loop, h11's plain-text 400s, path
+  aliases, `Driver.stream` typing.
+
+  **L2 checklist additions**: the same prompt through the real CLI non-streamed, streamed, and streamed with
+  `include_usage` — reported total against the estimate; a real quota refusal on a plain-text stream; a client
+  leaving during a real non-streamed run kills the child; a real Ollama with `"Model"` and `"Stream"` keys and
+  with and without `include_usage`; the `openai` SDK's automatic retries on 429 add nothing to `usage.json`; a
+  real browser page (fetch, form post, `<img>`) against `serve`; `serve` and `Local` on one state dir; uvicorn
+  at its default log level on a cut stream; `claude auth status --json` field names on the installed CLI.
 
 ## 15. Open questions
 
