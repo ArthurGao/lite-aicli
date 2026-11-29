@@ -470,7 +470,6 @@ async def test_a_deferred_run_without_a_host_call_is_a_502() -> None:
 
     assert (raised.value.status, raised.value.type) == (502, "liteaicli_upstream_error")
     assert raised.value.message == DEFERRED_WITHOUT_CALL + " tools"
-    assert "x" not in raised.value.message.split("tool")[0]
 
 
 async def test_a_deferred_run_without_a_host_call_streams_no_chunk() -> None:

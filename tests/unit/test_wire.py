@@ -553,3 +553,17 @@ def test_a_request_that_is_not_an_object_is_a_400(body: Any) -> None:
 @pytest.mark.parametrize("body", [[], "x", None, 3])
 def test_ignored_params_of_a_request_that_is_not_an_object_is_empty(body: Any) -> None:
     assert ignored_params(body) == ()
+
+
+@pytest.mark.parametrize("kind", [["object", "null"], "string", None, 3])
+def test_tool_parameters_whose_type_is_not_object_are_a_400(kind: Any) -> None:
+    bad = tool("f", parameters={"type": kind, "properties": {}})
+    error = fails(req(tools=[bad]), "invalid_request_error", "tools[0].function.parameters.type")
+    assert error.message == "tools[0].function.parameters.type: must be 'object'"
+
+
+def test_tool_parameters_without_a_type_are_accepted() -> None:
+    schema = {"properties": {"a": {"type": "string"}}}
+    assert parse_request(req(tools=[tool("f", parameters=schema)])).tools == (
+        ToolSpec("f", "", schema),
+    )

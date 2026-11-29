@@ -132,14 +132,18 @@ class ScrubbedEnvTransport(SubprocessCLITransport):
     """Subprocess transport whose CLI process never sees Anthropic API credentials, a provider
     switch or another Anthropic endpoint."""
 
+    def __init__(self, prompt: str, options: ClaudeAgentOptions) -> None:
+        # Checked here too, where the runner builds the transport: inside connect() a
+        # RuntimeError would be mapped to an SDK failure, and a programming error must stay one.
+        _refuse_scrubbed_options_env(options)
+        super().__init__(prompt, options)
+
     def _build_command(self) -> list[str]:  # verified: claude-agent-sdk 0.2.174
         # verified: claude-agent-sdk 0.2.174 - connect() builds the command first, then spawns it
         # with os.environ + options.env; `env -u` acts on that merged environment, but its list is
         # read from os.environ here, so a scrubbed name arriving only through options.env would
         # pass. The runner never sets options.env: anything that does is a programming error.
-        carried = sorted(n for n in self._options.env if _scrubbed(n))
-        if carried:
-            raise RuntimeError(f"options.env may not carry {', '.join(carried)}")
+        _refuse_scrubbed_options_env(self._options)
         present = sorted(
             n for n in os.environ if _scrubbed(n) and n not in SCRUBBED_ENV and "=" not in n
         )
@@ -150,6 +154,12 @@ class ScrubbedEnvTransport(SubprocessCLITransport):
         # The SDK probes `claude -v` before every spawn, without the env scrub above and inside
         # our concurrency slot. It runs its own bundled, version-matched CLI, so skip the probe.
         return None
+
+
+def _refuse_scrubbed_options_env(options: ClaudeAgentOptions) -> None:
+    carried = sorted(n for n in options.env if _scrubbed(n))
+    if carried:
+        raise RuntimeError(f"options.env may not carry {', '.join(carried)}")
 
 
 def _scrubbed(name: str) -> bool:

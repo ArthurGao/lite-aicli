@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from collections.abc import AsyncGenerator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -1165,3 +1166,27 @@ async def test_without_a_schema_the_hook_defers_the_structured_output_tool_too()
 
     for name in ("StructuredOutput", "mcp__client__get_weather"):
         assert await hook(_pre_tool_use(name), "u", None) == DEFER
+
+
+async def test_a_scrubbed_name_in_options_env_stays_a_runtime_error() -> None:
+    # The runner never sets options.env, so the test injects it where the transport is built
+    # (the public transport_factory): the guard runs in ScrubbedEnvTransport.__init__, outside
+    # the awaited SDK call whose exceptions are mapped to DriverError.
+    def factory(prompt: str, options: ClaudeAgentOptions) -> ScrubbedEnvTransport:
+        return ScrubbedEnvTransport(prompt, replace(options, env={"ANTHROPIC_API_KEY": "k"}))
+
+    fq = FakeQuery([INIT, result()])
+    runner = ClaudeRunner(query=fq, transport_factory=factory)
+
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY") as info:
+        await runner.run(PROMPT, "m")
+
+    assert not isinstance(info.value, DriverError)
+    assert fq.calls == []  # stopped before the SDK was called
+
+
+def test_the_transport_refuses_a_scrubbed_options_env_when_built() -> None:
+    options = ClaudeAgentOptions(cli_path="/fake/claude", env={"CLAUDE_CODE_PLUGIN_DIRS": "/p"})
+
+    with pytest.raises(RuntimeError, match="CLAUDE_CODE_PLUGIN_DIRS"):
+        ScrubbedEnvTransport("p", options)

@@ -157,6 +157,10 @@ def _tools(raw: Any) -> tuple[ToolSpec, ...]:
             raise _bad(f"tools[{i}].function.description", "must be a string")
         if not isinstance(parameters, Mapping):
             raise _bad(f"tools[{i}].function.parameters", "must be an object")
+        # Function parameters are an object schema; any other `type` would make the SDK read the
+        # dict as a {param: type} map. Without `type` the runner adds "object".
+        if "type" in parameters and parameters["type"] != "object":
+            raise _bad(f"tools[{i}].function.parameters.type", "must be 'object'")
         specs.append(ToolSpec(name, description, dict(parameters)))
     return tuple(specs)
 
