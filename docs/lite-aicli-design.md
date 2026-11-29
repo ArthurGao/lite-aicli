@@ -924,6 +924,20 @@ were handled.)
   schema rewrite, the unmapped exceptions, the `finish_reason` mismatch, the unvalidated tool names and the
   wide read-back (its code is where this was ported from). It was not changed.
 
+- **L2 probe (2026-11-29, owner-approved, before L1)**: seven real calls through `ClaudeDriver` on the owner's
+  Claude subscription, `claude-haiku-5-5`, claude-agent-sdk 0.2.174 (bundled CLI 2.1.310), from a shell that
+  carried fifteen `CLAUDE_*` variables (among them `CLAUDE_CODE_PLUGIN_DIRS` and `CLAUDECODE`). All seven
+  answered, about 2 s each. Proven: the sign-in survives the environment scrub and `apiKeySource` is `none` for
+  a claude.ai sign-in (the fail-closed lock let every call run); a tool call is handed back and not executed
+  (`get_weather {"city":"Paris"}`); a tool with no parameters is offered as a schema (`get_time {}`);
+  structured output works alone and with tools offered (so the hook leaving the structured-output tool alone
+  is right); streaming is real (six content deltas, first chunk at once); a tool-history transcript is
+  answered from the tool result; no child process is left after any call and no temporary directory is left
+  behind. Seen: a plain "pong" call costs about 626 prompt tokens with an empty system prompt, so the CLI adds
+  context of its own; with tools or a schema about 1,050–1,250. Not yet proven: that user-level hooks, MCP
+  servers and plugins are not loaded (the marker test needs a change to the owner's user settings; not done
+  without asking), and that `usage` is the sum over turns.
+
 ## 15. Open questions
 
 1. Settled 2026-11-29 (§5.4): settings the CLI cannot honour are accepted and reported in
