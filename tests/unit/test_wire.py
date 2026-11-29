@@ -445,3 +445,18 @@ def test_tool_calls_wire_compact_json_keeps_non_ascii_and_indexes_on_request() -
     indexed = tool_calls_wire(calls, indexed=True)
     assert [c["index"] for c in indexed] == [0, 1]
     assert indexed[1]["function"]["arguments"] == "{}"
+
+
+@pytest.mark.parametrize(
+    "arguments", ["[" * 200000, '{"a":' * 200000], ids=["deep-array", "deep-object"]
+)
+def test_deeply_nested_tool_call_arguments_are_a_400_not_a_recursion_error(arguments: str) -> None:
+    body = {
+        "model": "m",
+        "messages": [
+            USER,
+            {"role": "assistant", "content": None, "tool_calls": [call("c1", "f", arguments)]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ],
+    }
+    fails(body, "invalid_request_error", "messages[1].tool_calls[0].function.arguments")

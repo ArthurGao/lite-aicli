@@ -115,7 +115,7 @@ def _tool_calls(raw: Any, field: str) -> tuple[ToolCall, ...]:
             raise _bad(f"{at}.function.name", "must be a non-empty string")
         try:
             parsed = json.loads(args) if isinstance(args, str) else None
-        except ValueError:
+        except (ValueError, RecursionError):  # deep nesting raises RecursionError
             parsed = None
         if not isinstance(parsed, dict):
             raise _bad(f"{at}.function.arguments", "must be a JSON object encoded as a string")
