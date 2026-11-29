@@ -24,3 +24,14 @@ def test_status_type_and_body(cls: type[errors.AicliError], status: int, type_: 
 def test_config_error_is_not_an_aicli_error() -> None:
     assert not issubclass(errors.ConfigError, errors.AicliError)
     assert issubclass(errors.ConfigError, Exception)
+
+
+def test_base_class_defaults() -> None:
+    err = errors.AicliError("x")
+    assert (err.status, err.type, err.message) == (500, "liteaicli_error", "x")
+    assert err.body()["error"]["type"] == "liteaicli_error"
+
+
+def test_config_error_carries_its_key() -> None:
+    assert errors.ConfigError("m", key="a.b").key == "a.b"
+    assert errors.ConfigError("m").key is None

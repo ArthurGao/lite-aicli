@@ -56,7 +56,8 @@ def with_upstream(name: str, **body: Any) -> dict[str, Any]:
 def bad(data: dict[str, Any], key: str) -> None:
     with pytest.raises(ConfigError) as ei:
         parse(data)
-    assert key in str(ei.value)
+    assert ei.value.key == key
+    assert str(ei.value).startswith(key)
 
 
 def test_minimal_config_gets_defaults() -> None:
@@ -142,7 +143,10 @@ def test_needs_an_upstream() -> None:
 
 @pytest.mark.parametrize("name", ["Claude", "-a", "", "a" * 33, "a b", "a.b"])
 def test_upstream_names(name: str) -> None:
-    bad({"upstreams": {name: {"kind": "cli", "driver": "claude", "models": ["m"]}}}, "upstreams")
+    bad(
+        {"upstreams": {name: {"kind": "cli", "driver": "claude", "models": ["m"]}}},
+        f"upstreams.{name}",
+    )
 
 
 def test_name_of_32_characters_is_fine() -> None:
@@ -205,7 +209,19 @@ def test_http_needs_base_url() -> None:
 
 
 @pytest.mark.parametrize(
-    "url", ["http://example.com", "https://10.0.0.5:11434", "http://localhost.evil.com", "http://"]
+    "url",
+    [
+        "http://example.com",
+        "https://10.0.0.5:11434",
+        "http://localhost.evil.com",
+        "http://",
+        "http://[::1",
+        "http://localhost:abc",
+        "http://localhost:99999",
+        "http://user@127.0.0.1",
+        "http://localhost@evil.com",
+        "http://evil.com\\@127.0.0.1",
+    ],
 )
 def test_http_base_url_must_be_loopback(url: str) -> None:
     bad(with_upstream("o", kind="http", base_url=url, models=["a"]), "upstreams.o.base_url")
@@ -285,7 +301,19 @@ def test_max_reply_bytes_floor_is_accepted() -> None:
 
 
 @pytest.mark.parametrize(
-    "hub", ["http://hub.example.net", "ftp://x", "hub.example.net", "https://", 5]
+    "hub",
+    [
+        "http://hub.example.net",
+        "ftp://x",
+        "hub.example.net",
+        "https://",
+        5,
+        "",
+        "https://[::1",
+        "https://hub.example.net:abc",
+        "https://user@hub.example.net",
+        "ws://localhost@evil.com",
+    ],
 )
 def test_hub_must_be_secure_unless_loopback(hub: Any) -> None:
     data = good()
@@ -321,9 +349,80 @@ def test_token_file_must_be_a_string() -> None:
         ("http://128.0.0.1", False),
         ("http://0.0.0.0", False),
         ("http://localhost.example.com", False),
+        ("http://127.0.0.1.example.com", False),
+        ("http://localhost./", False),
+        ("http://[::ffff:127.0.0.1]", True),
+        ("http://[::ffff:10.0.0.1]", False),
+        ("http://localhost@evil.com", False),
+        ("http://[::1", False),
+        ("http://localhost:abc", False),
         ("not a url", False),
         ("http://", False),
     ],
 )
 def test_loopback_host(url: str, expected: bool) -> None:
     assert loopback_host(url) is expected
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_timeout_must_be_finite(value: float) -> None:
+    data = good()
+    data["upstreams"]["claude"]["timeout_s"] = value
+    bad(data, "upstreams.claude.timeout_s")
+
+
+def test_huge_timeout_is_a_config_error() -> None:
+    data = good()
+    data["upstreams"]["claude"]["timeout_s"] = 10**400
+    bad(data, "upstreams.claude.timeout_s")
+
+
+def test_non_utf8_file_names_the_file(tmp_path: Path) -> None:
+    f = tmp_path / "latin.toml"
+    f.write_bytes(b'hub = "\xff\xfe"\n')
+    with pytest.raises(ConfigError, match=r"latin\.toml"):
+        load(f)
+
+
+def test_unreadable_path_names_the_file(tmp_path: Path) -> None:
+    (tmp_path / "isdir").mkdir()
+    with pytest.raises(ConfigError, match=r"isdir"):
+        load(tmp_path / "isdir")
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ({"kind": 5, "models": ["m"]}, "upstreams.x.kind"),
+        ({"kind": ["cli"], "models": ["m"]}, "upstreams.x.kind"),
+        ({"kind": "cli", "driver": 5, "models": ["m"]}, "upstreams.x.driver"),
+        ({"kind": "cli", "driver": ["claude"], "models": ["m"]}, "upstreams.x.driver"),
+        (
+            {"kind": "http", "base_url": "http://127.0.0.1:1", "models": ["m"], "api_key_env": 5},
+            "upstreams.x.api_key_env",
+        ),
+        (
+            {"kind": "http", "base_url": "http://127.0.0.1:1", "models": ["m"], "api_key_env": ""},
+            "upstreams.x.api_key_env",
+        ),
+        (
+            {"kind": "http", "base_url": "http://127.0.0.1:1", "models": ["m"], "features": [1]},
+            "upstreams.x.features",
+        ),
+        ("not a table", "upstreams.x"),
+    ],
+)
+def test_wrong_types(body: Any, key: str) -> None:
+    bad({"upstreams": {"x": body}}, key)
+
+
+def test_limits_must_be_a_table() -> None:
+    data = good()
+    data["limits"] = 5
+    bad(data, "limits")
+
+
+def test_empty_token_file_is_refused() -> None:
+    data = good()
+    data["token_file"] = ""
+    bad(data, "token_file")

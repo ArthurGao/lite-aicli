@@ -51,4 +51,8 @@ class UpstreamLost(AicliError):
 
 
 class ConfigError(Exception):
-    """Bad configuration; the message names the key. Never an AicliError."""
+    """Bad configuration; `key` is the dotted config key at fault. Never an AicliError."""
+
+    def __init__(self, message: str, key: str | None = None) -> None:
+        super().__init__(message)
+        self.key = key

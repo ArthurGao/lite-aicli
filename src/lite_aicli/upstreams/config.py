@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 import tomllib
@@ -10,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from lite_aicli.upstreams.errors import ConfigError
 
@@ -73,91 +74,131 @@ def load(path: Path | None = None) -> Config:
         with path.open("rb") as fh:
             data = tomllib.load(fh)
     except OSError as exc:
-        raise ConfigError(f"cannot read configuration file {path}: {exc.strerror}") from exc
+        raise ConfigError(
+            f"cannot read configuration file {path}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"configuration file {path} is not valid UTF-8") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"configuration file {path} is not valid TOML: {exc}") from exc
     return parse(data, path=path)
 
 
-def loopback_host(url: str) -> bool:
+def _fail(key: str, problem: str) -> ConfigError:
+    return ConfigError(f"{key} {problem}", key=key)
+
+
+def _url_parts(value: str, key: str) -> SplitResult:
+    """Split a URL; a malformed one (bad IPv6, bad port) or one with userinfo is a ConfigError."""
     try:
-        host = urlsplit(url).hostname
-    except ValueError:
-        return False
+        parts = urlsplit(value)
+        parts.port  # noqa: B018 - reading it validates the port
+    except ValueError as exc:
+        raise _fail(key, "is not a valid URL") from exc
+    if "@" in parts.netloc:
+        raise _fail(key, "must not carry user information")
+    return parts
+
+
+def _loopback(parts: SplitResult) -> bool:
+    host = parts.hostname
     if not host:
         return False
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def loopback_host(url: str) -> bool:
+    try:
+        return _loopback(_url_parts(url, "url"))
+    except ConfigError:
         return False
 
 
 def _unknown(data: Mapping[str, Any], allowed: set[str], prefix: str) -> None:
     for key in data:
         if key not in allowed:
-            raise ConfigError(f"unknown key: {prefix}{key}")
+            raise _fail(f"{prefix}{key}", "is not a known key")
 
 
 def _int_at_least(value: Any, minimum: int, key: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ConfigError(f"{key} must be an integer >= {minimum}")
+        raise _fail(key, f"must be an integer >= {minimum}")
     return int(value)
 
 
 def _str(value: Any, key: str) -> str:
     if not isinstance(value, str) or not value:
-        raise ConfigError(f"{key} must be a non-empty string")
+        raise _fail(key, "must be a non-empty string")
     return value
+
+
+def _timeout(value: Any, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _fail(key, "must be a number > 0")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise _fail(key, "is too large") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise _fail(key, "must be a finite number > 0")
+    return number
 
 
 def _models(body: Mapping[str, Any], key: str) -> tuple[str, ...]:
     raw = body.get("models")
     if not isinstance(raw, list) or not raw:
-        raise ConfigError(f"{key} must be a non-empty list of model names")
+        raise _fail(key, "must be a non-empty list of model names")
     models = tuple(_str(m, key) for m in raw)
     if len(set(models)) != len(models):
-        raise ConfigError(f"{key} lists a model twice")
+        raise _fail(key, "lists a model twice")
     return models
 
 
 def _upstream(name: str, body: Any) -> CliUpstreamConfig | HttpUpstreamConfig:
     prefix = f"upstreams.{name}"
     if not _NAME.fullmatch(name):
-        raise ConfigError(f"{prefix}: name must match {_NAME.pattern}")
+        raise _fail(prefix, f"is not a valid name (must match {_NAME.pattern})")
     if not isinstance(body, Mapping):
-        raise ConfigError(f"{prefix} must be a table")
+        raise _fail(prefix, "must be a table")
     kind = body.get("kind")
     if kind not in ("cli", "http"):
-        raise ConfigError(f"{prefix}.kind must be 'cli' or 'http'")
+        raise _fail(f"{prefix}.kind", "must be 'cli' or 'http'")
     _unknown(body, _CLI_KEYS if kind == "cli" else _HTTP_KEYS, f"{prefix}.")
     models = _models(body, f"{prefix}.models")
     concurrency = _int_at_least(body.get("max_concurrency", 2), 1, f"{prefix}.max_concurrency")
-    timeout = body.get("timeout_s", 300.0)
-    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
-        raise ConfigError(f"{prefix}.timeout_s must be a number > 0")
+    timeout = _timeout(body.get("timeout_s", 300.0), f"{prefix}.timeout_s")
     if kind == "cli":
         if body.get("driver") != "claude":
-            raise ConfigError(f"{prefix}.driver must be 'claude'")
+            raise _fail(f"{prefix}.driver", "must be 'claude'")
         return CliUpstreamConfig(
             name=name,
             driver="claude",
             models=models,
             max_concurrency=concurrency,
-            timeout_s=float(timeout),
+            timeout_s=timeout,
         )
     base_url = body.get("base_url")
-    if not isinstance(base_url, str) or urlsplit(base_url).scheme not in ("http", "https"):
-        raise ConfigError(f"{prefix}.base_url must be an http or https URL")
-    if not loopback_host(base_url):
-        raise ConfigError(f"{prefix}.base_url must point to a loopback host")
+    if not isinstance(base_url, str):
+        raise _fail(f"{prefix}.base_url", "must be an http or https URL")
+    parts = _url_parts(base_url, f"{prefix}.base_url")
+    if parts.scheme not in ("http", "https"):
+        raise _fail(f"{prefix}.base_url", "must be an http or https URL")
+    if not _loopback(parts):
+        raise _fail(f"{prefix}.base_url", "must point to a loopback host")
     raw_features = body.get("features", [])
     if not isinstance(raw_features, list) or not all(isinstance(f, str) for f in raw_features):
-        raise ConfigError(f"{prefix}.features must be a list of feature names")
+        raise _fail(f"{prefix}.features", "must be a list of feature names")
     features = frozenset(raw_features)
     if not features <= FEATURES:
-        raise ConfigError(f"{prefix}.features must be a subset of {sorted(FEATURES)}")
+        raise _fail(f"{prefix}.features", f"must be a subset of {sorted(FEATURES)}")
     api_key_env = body.get("api_key_env")
     if api_key_env is not None:
         api_key_env = _str(api_key_env, f"{prefix}.api_key_env")
@@ -167,14 +208,14 @@ def _upstream(name: str, body: Any) -> CliUpstreamConfig | HttpUpstreamConfig:
         models=models,
         features=features,
         max_concurrency=concurrency,
-        timeout_s=float(timeout),
+        timeout_s=timeout,
         api_key_env=api_key_env,
     )
 
 
 def _limits(body: Any) -> Limits:
     if not isinstance(body, Mapping):
-        raise ConfigError("limits must be a table")
+        raise _fail("limits", "must be a table")
     _unknown(body, _LIMIT_KEYS, "limits.")
     kwargs: dict[str, int] = {}
     for key in ("daily_requests", "daily_tokens"):
@@ -191,30 +232,29 @@ def parse(data: Mapping[str, Any], *, path: Path | None = None) -> Config:
     _unknown(data, _TOP_KEYS, "")
     raw = data.get("upstreams")
     if not isinstance(raw, Mapping) or not raw:
-        raise ConfigError("upstreams: at least one upstream is required")
+        raise _fail("upstreams", "needs at least one upstream")
     upstreams = tuple(_upstream(str(name), body) for name, body in raw.items())
     owner: dict[str, str] = {}
     for up in upstreams:
         for model in up.models:
             if model in owner:
-                raise ConfigError(
-                    f"upstreams.{up.name}.models: model {model!r} is already listed by "
-                    f"upstreams.{owner[model]}"
+                raise _fail(
+                    f"upstreams.{up.name}.models",
+                    f"lists model {model!r}, already listed by upstreams.{owner[model]}",
                 )
             owner[model] = up.name
     log_bodies = data.get("log_bodies", False)
     if not isinstance(log_bodies, bool):
-        raise ConfigError("log_bodies must be true or false")
+        raise _fail("log_bodies", "must be true or false")
     hub = data.get("hub")
     if hub is not None:
         if not isinstance(hub, str):
-            raise ConfigError("hub must be a URL string")
-        scheme = urlsplit(hub).scheme
-        if not (
-            urlsplit(hub).hostname
-            and (scheme in ("https", "wss") or (scheme in ("http", "ws") and loopback_host(hub)))
-        ):
-            raise ConfigError("hub must be https or wss unless its host is loopback")
+            raise _fail("hub", "must be a URL string")
+        parts = _url_parts(hub, "hub")
+        secure = parts.scheme in ("https", "wss")
+        local = parts.scheme in ("http", "ws") and _loopback(parts)
+        if not parts.hostname or not (secure or local):
+            raise _fail("hub", "must be https or wss unless its host is loopback")
     token_file = data.get("token_file")
     if token_file is not None:
         token_file = _str(token_file, "token_file")
