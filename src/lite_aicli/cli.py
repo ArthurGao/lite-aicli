@@ -1,5 +1,5 @@
-"""The `liteaicli` command line: `serve`, `connect`, `accept-risk`, `status`, `doctor`. No logic
-lives here."""
+"""The `liteaicli` command line: `serve`, `connect`, `accept-risk`, `status`, `doctor`,
+`hub token`. No logic lives here."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 
@@ -18,6 +18,9 @@ from lite_aicli import doctor
 from lite_aicli.upstreams import layer, notice
 from lite_aicli.upstreams.config import load
 from lite_aicli.upstreams.errors import AicliError, ConfigError
+
+if TYPE_CHECKING:
+    from lite_aicli.hub.tokens import FileTokenStore
 
 DEFAULT_PORT = 8761  # equals lite_aicli.local.server.DEFAULT_PORT (a test pins it); the server
 # module needs the `serve` extra, so `status` and `doctor` must not import it for a default.
@@ -140,6 +143,91 @@ def doctor_command(config: ConfigOption = None) -> None:
         typer.echo(f"{f'[{check.status}]':<6} {check.name}: {check.detail}")
     if any(check.status == "fail" for check in checks):
         raise typer.Exit(1)
+
+
+hub_app = typer.Typer(no_args_is_help=True, help="The hub that connectors dial out to.")
+token_app = typer.Typer(no_args_is_help=True, help="Pairing tokens: create, list, revoke.")
+hub_app.add_typer(token_app, name="token")
+app.add_typer(hub_app, name="hub")
+TokenFileOption = Annotated[
+    Path | None,
+    typer.Option("--file", help="Token file (default: hub-tokens.json in the state directory)."),
+]
+
+
+@contextmanager
+def _token_store(file: Path | None) -> Iterator[FileTokenStore]:
+    """The token file's store; its expected errors print and exit (2 bad input, 1 any other)."""
+    from lite_aicli.hub import tokens  # not at import time: `liteaicli serve` never loads the hub
+
+    path = file if file is not None else layer.default_state_dir() / tokens.DEFAULT_FILE
+    try:
+        yield tokens.FileTokenStore(path)
+    except tokens.TokenInputError as exc:
+        typer.echo(f"liteaicli: {exc}", err=True)
+        raise typer.Exit(2) from None
+    except tokens.TokenFileError as exc:
+        typer.echo(f"liteaicli: {exc}", err=True)
+        raise typer.Exit(1) from None
+    except OSError as exc:
+        typer.echo(f"liteaicli: {exc.strerror or type(exc).__name__}", err=True)
+        raise typer.Exit(1) from None
+
+
+@token_app.command("create")
+def token_create(
+    account: Annotated[str, typer.Option("--account", help="The account the token pairs.")],
+    label: Annotated[str, typer.Option("--label", help="A note, e.g. the computer.")] = "",
+    file: TokenFileOption = None,
+) -> None:
+    """Create a pairing token for an account and print it (shown only this once)."""
+    with _token_store(file) as store:
+        token = store.add(account, label)
+        entry = store.lookup(token)
+    token_id = entry.id if entry is not None else "?"
+    typer.echo(token)
+    typer.echo(
+        f"liteaicli: created token {token_id} for account {account}; it is shown only now "
+        "and cannot be shown again",
+        err=True,
+    )
+
+
+@token_app.command("list")
+def token_list(file: TokenFileOption = None) -> None:
+    """List the pairing tokens: id, account, label, created, last seen (never a secret)."""
+    with _token_store(file) as store:
+        entries = store.entries()
+    if not entries:
+        typer.echo("no pairing tokens")
+        return
+    rows = [("ID", "ACCOUNT", "LABEL", "CREATED", "LAST SEEN")] + [
+        (
+            e.id,
+            e.account,
+            e.label,
+            e.created.isoformat(),
+            "never" if e.last_seen is None else e.last_seen.isoformat(),
+        )
+        for e in entries
+    ]
+    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+    for row in rows:
+        typer.echo("  ".join([*(v.ljust(w) for v, w in zip(row, widths, strict=False)), row[4]]))
+
+
+@token_app.command("revoke")
+def token_revoke(
+    token_id: Annotated[str, typer.Argument(metavar="ID", help="The id `list` shows.")],
+    file: TokenFileOption = None,
+) -> None:
+    """Revoke a pairing token; a hub holding its connection closes it within one ping."""
+    with _token_store(file) as store:
+        removed = store.revoke(token_id)
+    if not removed:
+        typer.echo(f"liteaicli: no token with id {token_id}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"revoked {token_id}")
 
 
 def main() -> None:
