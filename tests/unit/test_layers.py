@@ -27,3 +27,11 @@ def test_driver_error_body_is_openai_shaped() -> None:
     assert DriverError(400, "invalid_request_error", "bad").body() == {
         "error": {"message": "bad", "type": "invalid_request_error", "param": None, "code": None}
     }
+
+
+def test_the_claude_prompt_module_does_not_load_the_sdk_or_anyio() -> None:
+    code = (
+        "import lite_aicli.drivers.claude.prompt, sys;"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in {'claude_agent_sdk', 'anyio'}))"
+    )
+    assert _run(code) == "[]"
