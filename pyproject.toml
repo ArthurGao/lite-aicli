@@ -6,12 +6,22 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-dependencies = []
+dependencies = [
+    "httpx==0.28.1",
+    "typer==0.29.3",
+]
 
 [project.optional-dependencies]
 claude = [
     "claude-agent-sdk==0.2.174",
 ]
+serve = [
+    "starlette==1.10.0",
+    "uvicorn==0.55.0",
+]
+
+[project.scripts]
+liteaicli = "lite_aicli.cli:main"
 
 [dependency-groups]
 dev = [

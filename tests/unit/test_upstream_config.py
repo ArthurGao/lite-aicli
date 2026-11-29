@@ -1,0 +1,329 @@
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lite_aicli.upstreams.config import (
+    CliUpstreamConfig,
+    Config,
+    HttpUpstreamConfig,
+    Limits,
+    default_path,
+    load,
+    loopback_host,
+    parse,
+)
+from lite_aicli.upstreams.errors import ConfigError
+
+DESIGN_EXAMPLE = """
+hub = "https://learn.example.net/aicli/connect"
+token_file = "~/.config/liteaicli/token"
+
+[upstreams.claude]
+kind = "cli"
+driver = "claude"
+models = ["claude-sonnet-5-5", "claude-haiku-5-5"]
+max_concurrency = 2
+timeout_s = 300
+
+[upstreams.ollama]
+kind = "http"
+base_url = "http://127.0.0.1:11434"
+models = ["qwen3:8b"]
+features = ["structured", "stream"]
+
+[limits]
+daily_requests = 300
+daily_tokens = 5_000_000
+max_reply_bytes = 4_194_304
+"""
+
+
+def good() -> dict[str, Any]:
+    return {
+        "upstreams": {
+            "claude": {"kind": "cli", "driver": "claude", "models": ["m1"]},
+        }
+    }
+
+
+def with_upstream(name: str, **body: Any) -> dict[str, Any]:
+    data = good()
+    data["upstreams"][name] = body
+    return data
+
+
+def bad(data: dict[str, Any], key: str) -> None:
+    with pytest.raises(ConfigError) as ei:
+        parse(data)
+    assert key in str(ei.value)
+
+
+def test_minimal_config_gets_defaults() -> None:
+    assert parse(good()) == Config(
+        upstreams=(CliUpstreamConfig(name="claude", driver="claude", models=("m1",)),),
+        limits=Limits(),
+    )
+
+
+def test_design_example_parses(tmp_path: Path) -> None:
+    f = tmp_path / "config.toml"
+    f.write_text(DESIGN_EXAMPLE)
+    assert load(f) == Config(
+        upstreams=(
+            CliUpstreamConfig(
+                name="claude",
+                driver="claude",
+                models=("claude-sonnet-5-5", "claude-haiku-5-5"),
+                max_concurrency=2,
+                timeout_s=300.0,
+            ),
+            HttpUpstreamConfig(
+                name="ollama",
+                base_url="http://127.0.0.1:11434",
+                models=("qwen3:8b",),
+                features=frozenset({"structured", "stream"}),
+            ),
+        ),
+        limits=Limits(daily_requests=300, daily_tokens=5_000_000, max_reply_bytes=4_194_304),
+        log_bodies=False,
+        hub="https://learn.example.net/aicli/connect",
+        token_file="~/.config/liteaicli/token",
+        path=f,
+    )
+
+
+def test_env_selects_the_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    f = tmp_path / "other.toml"
+    f.write_text(DESIGN_EXAMPLE)
+    monkeypatch.setenv("LITEAICLI_CONFIG", str(f))
+    assert default_path() == f
+    assert load().path == f
+
+
+def test_default_path_without_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LITEAICLI_CONFIG", raising=False)
+    assert default_path() == Path.home() / ".config" / "liteaicli" / "config.toml"
+
+
+def test_load_missing_or_invalid_toml(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=r"config\.toml"):
+        load(tmp_path / "config.toml")
+    f = tmp_path / "bad.toml"
+    f.write_text("this is = = not toml")
+    with pytest.raises(ConfigError, match=r"bad\.toml"):
+        load(f)
+
+
+def test_log_bodies_flag() -> None:
+    data = good()
+    data["log_bodies"] = True
+    assert parse(data).log_bodies is True
+    data["log_bodies"] = "yes"
+    bad(data, "log_bodies")
+
+
+def test_unknown_keys_at_every_level() -> None:
+    data = good()
+    data["extra"] = 1
+    bad(data, "extra")
+    data = good()
+    data["upstreams"]["claude"]["extra"] = 1
+    bad(data, "upstreams.claude.extra")
+    data = good()
+    data["limits"] = {"extra": 1}
+    bad(data, "limits.extra")
+
+
+def test_needs_an_upstream() -> None:
+    bad({}, "upstreams")
+    bad({"upstreams": {}}, "upstreams")
+
+
+@pytest.mark.parametrize("name", ["Claude", "-a", "", "a" * 33, "a b", "a.b"])
+def test_upstream_names(name: str) -> None:
+    bad({"upstreams": {name: {"kind": "cli", "driver": "claude", "models": ["m"]}}}, "upstreams")
+
+
+def test_name_of_32_characters_is_fine() -> None:
+    name = "a" * 32
+    cfg = parse({"upstreams": {name: {"kind": "cli", "driver": "claude", "models": ["m"]}}})
+    assert cfg.upstreams[0].name == name
+
+
+def test_kind() -> None:
+    bad({"upstreams": {"x": {"driver": "claude", "models": ["m"]}}}, "upstreams.x.kind")
+    bad({"upstreams": {"x": {"kind": "ftp", "models": ["m"]}}}, "upstreams.x.kind")
+
+
+def test_cli_rules() -> None:
+    bad({"upstreams": {"x": {"kind": "cli", "models": ["m"]}}}, "upstreams.x.driver")
+    bad(
+        {"upstreams": {"x": {"kind": "cli", "driver": "codex", "models": ["m"]}}},
+        "upstreams.x.driver",
+    )
+    for key, value in [
+        ("features", ["stream"]),
+        ("base_url", "http://127.0.0.1"),
+        ("api_key_env", "K"),
+    ]:
+        bad(
+            {"upstreams": {"x": {"kind": "cli", "driver": "claude", "models": ["m"], key: value}}},
+            f"upstreams.x.{key}",
+        )
+
+
+def test_http_upstream_fields() -> None:
+    data = with_upstream(
+        "o",
+        kind="http",
+        base_url="http://localhost:11434",
+        models=["a", "b"],
+        features=["tools"],
+        max_concurrency=4,
+        timeout_s=1.5,
+        api_key_env="OLLAMA_KEY",
+    )
+    assert parse(data).upstreams[1] == HttpUpstreamConfig(
+        name="o",
+        base_url="http://localhost:11434",
+        models=("a", "b"),
+        features=frozenset({"tools"}),
+        max_concurrency=4,
+        timeout_s=1.5,
+        api_key_env="OLLAMA_KEY",
+    )
+
+
+def test_http_needs_base_url() -> None:
+    bad(with_upstream("o", kind="http", models=["a"]), "upstreams.o.base_url")
+    bad(
+        with_upstream("o", kind="http", base_url="ftp://127.0.0.1", models=["a"]),
+        "upstreams.o.base_url",
+    )
+    bad(with_upstream("o", kind="http", base_url=5, models=["a"]), "upstreams.o.base_url")
+
+
+@pytest.mark.parametrize(
+    "url", ["http://example.com", "https://10.0.0.5:11434", "http://localhost.evil.com", "http://"]
+)
+def test_http_base_url_must_be_loopback(url: str) -> None:
+    bad(with_upstream("o", kind="http", base_url=url, models=["a"]), "upstreams.o.base_url")
+
+
+@pytest.mark.parametrize(
+    "models",
+    [[], "m", [1], ["a", "a"], [""]],
+)
+def test_models_rules(models: Any) -> None:
+    data = good()
+    data["upstreams"]["claude"]["models"] = models
+    bad(data, "upstreams.claude.models")
+
+
+def test_missing_models() -> None:
+    bad({"upstreams": {"x": {"kind": "cli", "driver": "claude"}}}, "upstreams.x.models")
+
+
+def test_a_model_belongs_to_one_upstream() -> None:
+    data = with_upstream("o", kind="http", base_url="http://127.0.0.1:1", models=["m1"])
+    with pytest.raises(ConfigError) as ei:
+        parse(data)
+    assert "m1" in str(ei.value)
+    assert "upstreams.o.models" in str(ei.value)
+
+
+def test_features_subset() -> None:
+    bad(
+        with_upstream(
+            "o", kind="http", base_url="http://127.0.0.1:1", models=["a"], features=["x"]
+        ),
+        "upstreams.o.features",
+    )
+    bad(
+        with_upstream(
+            "o", kind="http", base_url="http://127.0.0.1:1", models=["a"], features="tools"
+        ),
+        "upstreams.o.features",
+    )
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "2"])
+def test_max_concurrency_integer_at_least_one(value: Any) -> None:
+    data = good()
+    data["upstreams"]["claude"]["max_concurrency"] = value
+    bad(data, "upstreams.claude.max_concurrency")
+
+
+@pytest.mark.parametrize("value", [0, -1.0, True, "3"])
+def test_timeout_positive(value: Any) -> None:
+    data = good()
+    data["upstreams"]["claude"]["timeout_s"] = value
+    bad(data, "upstreams.claude.timeout_s")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("daily_requests", 0),
+        ("daily_requests", 1.5),
+        ("daily_tokens", -5),
+        ("max_reply_bytes", 1023),
+        ("max_reply_bytes", True),
+    ],
+)
+def test_limits_validation(key: str, value: Any) -> None:
+    data = good()
+    data["limits"] = {key: value}
+    bad(data, f"limits.{key}")
+
+
+def test_max_reply_bytes_floor_is_accepted() -> None:
+    data = good()
+    data["limits"] = {"max_reply_bytes": 1024}
+    assert parse(data).limits.max_reply_bytes == 1024
+
+
+@pytest.mark.parametrize(
+    "hub", ["http://hub.example.net", "ftp://x", "hub.example.net", "https://", 5]
+)
+def test_hub_must_be_secure_unless_loopback(hub: Any) -> None:
+    data = good()
+    data["hub"] = hub
+    bad(data, "hub")
+
+
+@pytest.mark.parametrize(
+    "hub", ["wss://hub.example.net/c", "https://h/c", "ws://127.0.0.1:8760/c", "http://localhost/c"]
+)
+def test_hub_good(hub: str) -> None:
+    data = good()
+    data["hub"] = hub
+    assert parse(data).hub == hub
+
+
+def test_token_file_must_be_a_string() -> None:
+    data = good()
+    data["token_file"] = 3
+    bad(data, "token_file")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://localhost:1", True),
+        ("http://LOCALHOST", True),
+        ("http://127.0.0.1", True),
+        ("http://127.5.6.7:80/x", True),
+        ("http://[::1]:8080", True),
+        ("http://10.0.0.1", False),
+        ("http://example.com", False),
+        ("http://128.0.0.1", False),
+        ("http://0.0.0.0", False),
+        ("http://localhost.example.com", False),
+        ("not a url", False),
+        ("http://", False),
+    ],
+)
+def test_loopback_host(url: str, expected: bool) -> None:
+    assert loopback_host(url) is expected

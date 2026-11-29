@@ -35,3 +35,22 @@ def test_the_claude_prompt_module_does_not_load_the_sdk_or_anyio() -> None:
         "print(sorted(m for m in sys.modules if m.split('.')[0] in {'claude_agent_sdk', 'anyio'}))"
     )
     assert _run(code) == "[]"
+
+
+def test_importing_the_upstreams_package_loads_no_server_or_sdk() -> None:
+    code = (
+        "import lite_aicli.upstreams, lite_aicli.upstreams.config, "
+        "lite_aicli.upstreams.errors, sys;"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in "
+        "{'claude_agent_sdk', 'starlette', 'uvicorn'}))"
+    )
+    assert _run(code) == "[]"
+
+
+def test_upstream_errors_load_only_the_standard_library() -> None:
+    code = (
+        "import lite_aicli.upstreams.errors, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.drivers') "
+        "or m.split('.')[0] in {'httpx', 'anyio', 'claude_agent_sdk'}))"
+    )
+    assert _run(code) == "[]"
