@@ -1,0 +1,213 @@
+"""`liteaicli serve | status | doctor`: exact output and exit codes on a tmp config and state."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from lite_aicli import cli, doctor
+from lite_aicli.doctor import Check
+from lite_aicli.local import server
+from lite_aicli.upstreams import layer
+from lite_aicli.upstreams.log import LogEntry, UsageLog
+from lite_aicli.upstreams.usage import UsageStore
+from tests.layer_fakes import at
+
+HTTP_TOML = """
+[upstreams.local]
+kind = "http"
+base_url = "http://127.0.0.1:11434"
+models = ["m1"]
+
+[limits]
+daily_requests = 50
+"""
+runner = CliRunner()
+
+
+@pytest.fixture
+def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "state"
+    monkeypatch.setattr(layer, "default_state_dir", lambda: path)
+    monkeypatch.setattr(cli, "_now", lambda: at(29))
+    monkeypatch.delenv("LITEAICLI_LOCAL_TOKEN", raising=False)
+    monkeypatch.delenv("LITEAICLI_CONFIG", raising=False)
+    return path
+
+
+@pytest.fixture
+def cfg(tmp_path: Path) -> Path:
+    path = tmp_path / "config.toml"
+    path.write_text(HTTP_TOML)
+    path.chmod(0o600)
+    return path
+
+
+class RunRecorder:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, upstreams: Any, **kwargs: Any) -> None:
+        self.calls.append({"models": [m["id"] for m in upstreams.models()], **kwargs})
+
+
+@pytest.fixture
+def recorder(monkeypatch: pytest.MonkeyPatch) -> RunRecorder:
+    rec = RunRecorder()
+    monkeypatch.setattr(server, "run", rec)
+    return rec
+
+
+def test_serve_builds_the_layer_and_runs_on_the_default_port(
+    state: Path, cfg: Path, recorder: RunRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITEAICLI_LOCAL_TOKEN", "t0k")
+    result = runner.invoke(cli.app, ["serve", "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert recorder.calls == [{"models": ["m1"], "port": 8761, "local_token": "t0k"}]
+
+
+def test_the_default_port_is_the_servers(state: Path) -> None:
+    assert cli.DEFAULT_PORT == server.DEFAULT_PORT
+
+
+def test_serve_takes_a_port_and_treats_an_empty_token_as_unset(
+    state: Path, cfg: Path, recorder: RunRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITEAICLI_LOCAL_TOKEN", "")
+    result = runner.invoke(cli.app, ["serve", "--port", "9000", "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert recorder.calls == [{"models": ["m1"], "port": 9000, "local_token": None}]
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "-1", "x"])
+def test_serve_refuses_a_bad_port_with_exit_2(
+    state: Path, cfg: Path, recorder: RunRecorder, port: str
+) -> None:
+    result = runner.invoke(cli.app, ["serve", "--port", port, "--config", str(cfg)])
+    assert result.exit_code == 2
+    assert recorder.calls == []
+
+
+def test_serve_reads_the_config_from_the_environment_when_not_given(
+    state: Path, cfg: Path, recorder: RunRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITEAICLI_CONFIG", str(cfg))
+    assert runner.invoke(cli.app, ["serve"]).exit_code == 0
+    assert recorder.calls[0]["models"] == ["m1"]
+
+
+def test_a_config_error_prints_its_message_and_exits_2(
+    state: Path, tmp_path: Path, recorder: RunRecorder
+) -> None:
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[upstreams.a]\nkind = 'x'\n")
+    result = runner.invoke(cli.app, ["serve", "--config", str(bad)])
+    assert result.exit_code == 2
+    assert result.stderr == "upstreams.a.kind must be 'cli' or 'http'\n"
+    assert result.stdout == ""
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert recorder.calls == []
+
+
+def test_serve_without_the_serve_extra_exits_1_with_a_hint(
+    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "lite_aicli.local.server", None)
+    result = runner.invoke(cli.app, ["serve", "--config", str(cfg)])
+    assert result.exit_code == 1
+    assert "lite-aicli[serve]" in result.stderr
+
+
+def test_a_library_error_exits_1_with_its_message(
+    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(upstreams: Any, **kwargs: Any) -> None:
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(server, "run", boom)
+    result = runner.invoke(cli.app, ["serve", "--config", str(cfg)])
+    assert result.exit_code == 1
+    assert result.stderr == "liteaicli: Address already in use\n"
+
+
+def test_status_prints_today_the_last_lines_and_the_connector(state: Path, cfg: Path) -> None:
+    UsageStore(state, lambda: at(29)).add(requests=3, tokens=90)
+    log = UsageLog(state)
+    log.write(LogEntry("2026-11-29T12:00:00+10:00", "local", "m1", 200, 0.5, 30, False))
+    result = runner.invoke(cli.app, ["status", "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        "today 2026-11-29: requests 3 of 50, tokens 90 of no cap\n"
+        "last requests:\n"
+        "  2026-11-29T12:00:00+10:00  local  m1  200  30 tokens\n"
+        "connector: not built yet\n"
+    )
+
+
+def test_status_contacts_no_upstream(
+    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden(*a: Any, **k: Any) -> Any:
+        raise AssertionError("status must not reach an upstream")
+
+    monkeypatch.setattr(doctor, "_fetch_models", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    assert runner.invoke(cli.app, ["status", "--config", str(cfg)]).exit_code == 0
+
+
+def test_status_with_a_bad_config_exits_2(state: Path, tmp_path: Path) -> None:
+    result = runner.invoke(cli.app, ["status", "--config", str(tmp_path / "missing.toml")])
+    assert result.exit_code == 2
+    assert result.stderr.startswith("cannot read configuration file")
+
+
+def test_status_with_an_unreadable_usage_store_exits_1_without_a_traceback(
+    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*a: Any, **k: Any) -> Any:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(doctor, "status_report", boom)
+    result = runner.invoke(cli.app, ["status", "--config", str(cfg)])
+    assert result.exit_code == 1
+    assert result.stderr == "liteaicli: Permission denied\n"
+
+
+def test_doctor_prints_one_line_per_check_and_exits_0_unless_one_fails(
+    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake(path: Path | None, *, environ: Any, **kw: Any) -> list[Check]:
+        seen.update(path=path, environ=environ)
+        return [Check("config", "ok", "fine"), Check("state dir mode", "warn", "mode is 755")]
+
+    monkeypatch.setattr(doctor, "run_checks", fake)
+    result = runner.invoke(cli.app, ["doctor", "--config", str(cfg)])
+    assert result.exit_code == 0
+    assert result.stdout == "[ok]   config: fine\n[warn] state dir mode: mode is 755\n"
+    assert seen["path"] == cfg
+    assert "PATH" in seen["environ"]
+
+
+def test_doctor_exits_1_when_a_check_fails(
+    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        doctor,
+        "run_checks",
+        lambda path, *, environ, **kw: [Check("config", "fail", "bad"), Check("x", "ok", "y")],
+    )
+    result = runner.invoke(cli.app, ["doctor"])
+    assert result.exit_code == 1
+    assert result.stdout == "[fail] config: bad\n[ok]   x: y\n"
+
+
+def test_the_console_script_target_exists() -> None:
+    assert callable(cli.main)

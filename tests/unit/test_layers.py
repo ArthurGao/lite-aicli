@@ -123,3 +123,13 @@ def test_importing_the_local_package_does_not_load_the_server() -> None:
         "or m.split('.')[0] in {'starlette', 'uvicorn'}))"
     )
     assert _run(code) == "[]"
+
+
+def test_the_cli_and_doctor_load_neither_the_sdk_nor_the_server() -> None:
+    code = (
+        "import lite_aicli.cli, lite_aicli.doctor, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith(('lite_aicli.local', "
+        "'lite_aicli.connector', 'lite_aicli.hub', 'lite_aicli.drivers')) or "
+        "m.split('.')[0] in {'claude_agent_sdk', 'starlette', 'uvicorn'}))"
+    )
+    assert _run(code) == "[]"
