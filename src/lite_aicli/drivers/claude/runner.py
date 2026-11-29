@@ -1,0 +1,371 @@
+"""One run of the `claude` CLI through the Agent SDK, as a plain model call (design §5.4).
+
+Ported from llm-gateway's measured runner; verified against claude-agent-sdk 0.2.174 (bundled
+CLI 2.1.310):
+- query(*, prompt, options, transport) is an async generator; closing it (aclose) stops the CLI
+  child. It is always closed here, under a shielded cancel scope, on every way out.
+- The child env is os.environ + options.env, built inside SubprocessCLITransport.connect();
+  options.env cannot delete a variable. ScrubbedEnvTransport therefore prefixes the command with
+  `env -u ...`, so the variables that would switch billing or endpoint are absent from the CLI
+  process without touching this process's environment (POSIX only).
+- Isolation: tools=[] (no built-in tool), permission_mode="dontAsk", a fixed max_turns,
+  setting_sources=[] (no user / project / local settings, so no CLAUDE.md, hooks or configured
+  MCP servers), skills=[], plugins=[], only our own MCP server + strict_mcp_config,
+  verbatim_prompts (no @file or slash commands), and a fresh empty cwd per call.
+- SystemMessage(init).data["apiKeySource"] says how the CLI authenticated; a call that would be
+  billed to an API key is stopped before any text is passed on.
+- Host tools are offered as in-process SDK MCP tools (server "client", seen by the model as
+  `mcp__client__<name>`); a PreToolUse hook answers "defer" for every call, so the run stops
+  with stop_reason "tool_deferred" and nothing is executed (their handler raises). All tool_use
+  blocks of the turn arrive in the AssistantMessage, so calls are read from there.
+- With include_partial_messages the CLI also emits StreamEvent messages carrying the raw API
+  stream events; text deltas are passed on as TextDelta.
+"""
+
+import re
+import shutil
+import tempfile
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, cast
+
+import anyio
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKError,
+    HookMatcher,
+    Message,
+    RateLimitEvent,
+    ResultError,
+    ResultMessage,
+    SdkMcpTool,
+    StreamEvent,
+    SystemMessage,
+    TextBlock,
+    ToolUseBlock,
+    Transport,
+    create_sdk_mcp_server,
+    tool,
+)
+from claude_agent_sdk import query as sdk_query
+
+# verified: claude-agent-sdk 0.2.174 (private module; SubprocessCLITransport(prompt, options))
+from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+from claude_agent_sdk.types import HookContext, HookInput, McpServerConfig, SyncHookJSONOutput
+
+from lite_aicli.drivers.base import DriverError
+from lite_aicli.drivers.claude.prompt import SdkPrompt
+from lite_aicli.drivers.wire import ToolCall, ToolSpec
+
+# Never in the CLI's environment, or the call bills the API or goes elsewhere (design §5.4).
+SCRUBBED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
+# apiKeySource values (SystemMessage init) meaning the CLI is about to bill an API key.
+API_BILLED_KEY_SOURCES = frozenset({"ANTHROPIC_API_KEY", "apiKeyHelper"})
+CLIENT_SERVER = "client"  # the in-process MCP server carrying the host's tools
+TOOL_PREFIX = f"mcp__{CLIENT_SERVER}__"  # how the model sees a host tool's name
+STRUCTURED_OUTPUT_TOOL = "StructuredOutput"  # the CLI's own tool for output_format
+STRUCTURED_RETRIES = 2  # extra turns for a structured answer off its schema
+_LABEL = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # a CLI subtype / reason, never free text
+_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")  # what a tool name looks like
+
+QueryFn = Callable[..., AsyncIterator[Message]]
+TransportFactory = Callable[[str, ClaudeAgentOptions], Transport]
+
+
+@dataclass(frozen=True)
+class RunnerOptions:
+    max_concurrency: int = 2
+    timeout_s: float = 300.0
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    text: str
+
+
+@dataclass(frozen=True)
+class RunResult:
+    text: str
+    structured: Any
+    usage: dict[str, Any]
+    stop_reason: str | None
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
+class ScrubbedEnvTransport(SubprocessCLITransport):
+    """Subprocess transport whose CLI process never sees Anthropic API credentials."""
+
+    def _build_command(self) -> list[str]:  # verified: claude-agent-sdk 0.2.174
+        unset = [arg for name in SCRUBBED_ENV for arg in ("-u", name)]
+        return ["/usr/bin/env", *unset, *super()._build_command()]
+
+    async def _check_claude_version(self) -> None:  # verified: claude-agent-sdk 0.2.174
+        # The SDK probes `claude -v` before every spawn, without the env scrub above and inside
+        # our concurrency slot. It runs its own bundled, version-matched CLI, so skip the probe.
+        return None
+
+
+class ClaudeRunner:
+    """Runs the Agent SDK as a plain model call, at most `max_concurrency` at a time."""
+
+    def __init__(
+        self,
+        options: RunnerOptions = RunnerOptions(),  # noqa: B008 - frozen, so safe to share
+        *,
+        query: QueryFn = sdk_query,
+        transport_factory: TransportFactory = ScrubbedEnvTransport,
+    ) -> None:
+        self._options = options
+        self._query = query
+        self._transport_factory = transport_factory
+        self._slots = anyio.Semaphore(options.max_concurrency)
+
+    async def run(
+        self,
+        prompt: SdkPrompt,
+        model: str,
+        *,
+        schema: dict[str, Any] | None = None,
+        tools: Sequence[ToolSpec] = (),
+    ) -> RunResult:
+        final: RunResult | None = None
+        async for item in self.events(prompt, model, schema=schema, tools=tools):
+            if isinstance(item, RunResult):
+                final = item
+        assert final is not None  # events() ends with a RunResult or raises
+        return final
+
+    async def events(
+        self,
+        prompt: SdkPrompt,
+        model: str,
+        *,
+        schema: dict[str, Any] | None = None,
+        tools: Sequence[ToolSpec] = (),
+        partial: bool = False,
+    ) -> AsyncGenerator[TextDelta | RunResult, None]:
+        """Zero or more TextDelta (only when partial), then exactly one RunResult, or raises
+        DriverError. Closing it early or cancelling its consumer stops the CLI and cleans up."""
+        async with self._slots:  # held for the generator's whole life
+            cwd = await anyio.to_thread.run_sync(tempfile.mkdtemp, "", "liteaicli-claude-")
+            try:
+                options = _sdk_options(prompt, model, schema, tools, partial, cwd)
+                transport = self._transport_factory(prompt.prompt, options)
+                # query() is declared as AsyncIterator but is an async generator; aclose() stops
+                # the CLI.
+                stream = cast(
+                    AsyncGenerator[Message, None],
+                    self._query(prompt=prompt.prompt, options=options, transport=transport),
+                )
+                try:
+                    reader = _Reader({t.name for t in tools}, schema is not None)
+                    # One deadline for the whole run; no cancel scope spans a yield, because a
+                    # yield hands control to the consumer's own scopes.
+                    deadline = anyio.current_time() + self._options.timeout_s
+                    while True:
+                        message = await self._next(stream, deadline)
+                        if message is None:
+                            break
+                        delta = reader.read(message)
+                        if delta is not None and partial:
+                            yield delta
+                    yield reader.finish()
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await stream.aclose()
+            finally:
+                with anyio.CancelScope(shield=True):  # clean up even when the caller is cancelled
+                    await anyio.to_thread.run_sync(shutil.rmtree, cwd, True)
+
+    async def _next(self, stream: AsyncGenerator[Message, None], deadline: float) -> Message | None:
+        try:
+            with anyio.fail_after(max(0.0, deadline - anyio.current_time())):
+                return await anext(stream, None)
+        except TimeoutError:
+            raise DriverError(
+                504,
+                "liteaicli_timeout",
+                f"claude-agent-sdk call exceeded timeout_s={self._options.timeout_s}",
+            ) from None
+        except ClaudeSDKError as exc:
+            # from None: the SDK's own text can quote the prompt or the CLI's output.
+            raise _upstream(f"claude-agent-sdk failed: {_why(exc)}") from None
+
+
+def _sdk_options(
+    prompt: SdkPrompt,
+    model: str,
+    schema: dict[str, Any] | None,
+    tools: Sequence[ToolSpec],
+    partial: bool,
+    cwd: str,
+) -> ClaudeAgentOptions:
+    client: dict[str, McpServerConfig] = {
+        CLIENT_SERVER: create_sdk_mcp_server(CLIENT_SERVER, tools=[_offered(t) for t in tools])
+    }
+    return ClaudeAgentOptions(
+        tools=[],  # never a built-in tool
+        allowed_tools=[f"{TOOL_PREFIX}{t.name}" for t in tools],
+        permission_mode="dontAsk",
+        # A tool call stops the run (deferred); the second turn only lets the call be made.
+        # Structured output goes through the CLI's StructuredOutput tool: an answer off the
+        # schema is retried in another turn (llm-gateway measured max_turns=1 failing ~1 in 5
+        # with error_max_turns, 2026-11-22), so it gets two more.
+        max_turns=(2 if tools else 1) + (STRUCTURED_RETRIES if schema else 0),
+        system_prompt=prompt.system_prompt,
+        setting_sources=[],
+        skills=[],
+        plugins=[],
+        mcp_servers=client if tools else {},
+        hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[_defer])]} if tools else None,
+        strict_mcp_config=True,
+        verbatim_prompts=True,
+        cwd=cwd,
+        model=model,
+        output_format={"type": "json_schema", "schema": schema} if schema else None,
+        include_partial_messages=partial,
+    )
+
+
+class _Reader:
+    """Reads the SDK's messages of one run into text deltas and the final RunResult."""
+
+    def __init__(self, offered: set[str], structured: bool) -> None:
+        self._offered = offered
+        self._structured = structured
+        self._texts: list[str] = []
+        self._calls: list[ToolCall] = []
+        self._final: ResultMessage | None = None
+
+    def read(self, message: Message) -> TextDelta | None:
+        if isinstance(message, SystemMessage) and message.subtype == "init":
+            _check_key_source(message.data.get("apiKeySource"))
+        elif isinstance(message, StreamEvent):
+            return _text_delta(message.event)
+        elif isinstance(message, AssistantMessage):
+            if message.error is not None:
+                raise _assistant_error(message.error)
+            self._texts += [b.text for b in message.content if isinstance(b, TextBlock)]
+            self._calls += [
+                _client_call(b, self._offered)
+                for b in message.content
+                if isinstance(b, ToolUseBlock) and not self._answers_schema(b)
+            ]
+        elif isinstance(message, RateLimitEvent):
+            if message.rate_limit_info.status == "rejected":
+                raise DriverError(
+                    429, "liteaicli_upstream_quota", "Claude subscription rate limit reached"
+                )
+        elif isinstance(message, ResultMessage):
+            self._final = message
+        return None
+
+    def finish(self) -> RunResult:
+        final = self._final
+        if final is None:
+            raise _upstream("claude-agent-sdk call ended without a result")
+        if final.is_error:
+            raise _result_error(final)
+        return RunResult(
+            text="".join(self._texts) or (final.result or ""),
+            structured=final.structured_output,
+            usage=dict(final.usage or {}),
+            stop_reason=final.stop_reason,
+            tool_calls=tuple(self._calls),
+        )
+
+    def _answers_schema(self, block: ToolUseBlock) -> bool:
+        # With output_format set, the CLI answers through its own StructuredOutput tool and the
+        # result arrives in ResultMessage.structured_output (claude-agent-sdk 0.2.174).
+        return self._structured and block.name == STRUCTURED_OUTPUT_TOOL
+
+
+def _text_delta(event: dict[str, Any]) -> TextDelta | None:
+    delta = event.get("delta")
+    if event.get("type") != "content_block_delta" or not isinstance(delta, dict):
+        return None
+    text = delta.get("text")
+    if delta.get("type") != "text_delta" or not isinstance(text, str):
+        return None
+    return TextDelta(text)
+
+
+async def _never_run(_args: dict[str, Any]) -> dict[str, Any]:
+    raise RuntimeError("host tools are deferred to the host, never run by lite-aicli")
+
+
+def _offered(spec: ToolSpec) -> SdkMcpTool[Any]:
+    return tool(spec.name, spec.description, spec.parameters)(_never_run)
+
+
+async def _defer(
+    _input: HookInput, _tool_use_id: str | None, _context: HookContext
+) -> SyncHookJSONOutput:
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "defer"}}
+
+
+def _client_call(block: ToolUseBlock, offered: set[str]) -> ToolCall:
+    # The transcript names earlier calls by their host names, so the model may call a tool
+    # unprefixed (llm-gateway, seen 2026-10-31); a bare name counts when it is one of this
+    # request's tools, anything else is refused.
+    name = block.name.removeprefix(TOOL_PREFIX)
+    if name not in offered:
+        # the name is the model's own text and this message may be logged: quote only a plain name
+        shown = repr(block.name) if _TOOL_NAME.match(block.name) else "an unknown tool"
+        raise _upstream(f"the model called {shown}, which is not one of the host's tools")
+    return ToolCall(block.id, name, dict(block.input))
+
+
+def _check_key_source(source: object) -> None:
+    if source in API_BILLED_KEY_SOURCES:
+        raise DriverError(
+            502,
+            "liteaicli_api_billing",
+            f"Claude CLI would authenticate with {source} and bill the API, not the subscription; "
+            "aborted. Remove that credential from the CLI's environment or settings.",
+        )
+
+
+def _assistant_error(kind: str) -> DriverError:
+    if kind in ("rate_limit", "billing_error"):
+        return DriverError(
+            429, "liteaicli_upstream_quota", f"Claude subscription refused the call: {kind}"
+        )
+    if kind == "authentication_failed":
+        return DriverError(
+            502,
+            "liteaicli_not_signed_in",
+            "Claude sign-in missing or expired: run `claude` and `/login`",
+        )
+    return _upstream(f"claude-agent-sdk call failed: {_describe(kind, None, None)}")
+
+
+def _result_error(result: ResultMessage) -> DriverError:
+    if result.api_error_status == 429:
+        return DriverError(
+            429, "liteaicli_upstream_quota", "Claude subscription refused the call: HTTP 429"
+        )
+    detail = _describe(result.subtype, None, result.api_error_status)
+    return _upstream(f"claude-agent-sdk call failed: {detail}")
+
+
+def _upstream(message: str) -> DriverError:
+    return DriverError(502, "liteaicli_upstream_error", message)
+
+
+def _why(exc: ClaudeSDKError) -> str:
+    """The SDK error's type, and for a failed CLI result (`ResultError`, claude-agent-sdk 0.2.174)
+    its subtype, terminal reason and API status — never its result text or errors, which can
+    quote the prompt."""
+    if not isinstance(exc, ResultError):
+        return type(exc).__name__
+    return f"ResultError ({_describe(exc.subtype, exc.terminal_reason, exc.api_error_status)})"
+
+
+def _describe(subtype: str | None, reason: str | None, status: int | None) -> str:
+    """`subtype, reason (HTTP n)`; a value that is not a plain label is shown as `other`, so a
+    field the SDK one day fills with prose never reaches a log."""
+    labels = [v if _LABEL.match(v) else "other" for v in (subtype, reason) if v]
+    http = f" (HTTP {status})" if status is not None else ""
+    return f"{', '.join(labels) or 'unknown'}{http}"
