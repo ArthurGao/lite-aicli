@@ -462,6 +462,10 @@ def test_a_file_without_reservations_reads_as_none(tmp_path: Path) -> None:
         {"pid": 1, "tokens": 1, "expires": float("inf")},  # json writes Infinity, reads it back
         {"pid": 1, "tokens": 1, "expires": float("nan")},
         {"pid": 1, "tokens": 1, "expires": True},
+        {"pid": 1, "tokens": 1, "expires": 10**400},  # math.isfinite would raise OverflowError
+        {"pid": 1, "tokens": 10**400, "expires": 1e12},
+        {"pid": 1, "tokens": 10**12 + 1, "expires": 1e12},
+        {"pid": 1, "tokens": 1, "expires": {"nested": [1, 2]}},
     ],
 )
 def test_a_corrupt_reservation_entry_is_dropped_not_the_file(
@@ -540,3 +544,67 @@ def test_the_next_write_rewrites_the_file_without_the_bad_entry(tmp_path: Path) 
     assert store.reserve(key="a", tokens=1, limit=10, ttl_s=60.0)
     assert set(_file(tmp_path)["reservations"]) == {"a"}
     assert not [p for p in tmp_path.iterdir() if "corrupt" in p.name]
+
+
+# --- round 3 ---------------------------------------------------------------------------------
+
+
+def test_a_huge_integer_expiry_is_dropped_by_the_next_write(tmp_path: Path) -> None:
+    raw = '{"days":{},"reservations":{"k":{"pid":1,"tokens":1,"expires":1' + "0" * 400 + "}}}"
+    (tmp_path / "usage.json").write_text(raw)
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.today() == DayUsage("2026-11-29", 0, 0)
+    assert store.reserved_tokens() == 0
+    assert store.reserve(key="a", tokens=1, limit=10, ttl_s=60.0)
+    assert set(_file(tmp_path)["reservations"]) == {"a"}
+
+
+def test_parse_reservations_never_raises_for_any_json_value() -> None:
+    weird: list[object] = [
+        None,
+        3,
+        "x",
+        [1],
+        {"k": None},
+        {"k": []},
+        {"k": {"pid": [], "tokens": {}, "expires": "x"}},
+        {"k": {"pid": 10**400, "tokens": -(10**400), "expires": -(10**400)}},
+    ]
+    for raw in weird:
+        assert usage._parse_reservations(raw) == {}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"pid": os.getpid(), "tokens": 90, "expires": 1e308},  # our own pid: alive
+        {"pid": 1, "tokens": 90, "expires": 9e18},  # pid 1 is alive (and not ours to signal)
+    ],
+    ids=["own-pid-1e308", "pid1-9e18"],
+)
+def test_a_reservation_expiring_implausibly_late_is_dropped(
+    tmp_path: Path, entry: dict[str, object]
+) -> None:
+    assert usage.MAX_RESERVATION_S == 2 * 3600
+    (tmp_path / "usage.json").write_text(json.dumps({"days": {}, "reservations": {"k": entry}}))
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.reserved_tokens() == 0
+    assert store.reserve(key="a", tokens=10, limit=100, ttl_s=60.0)  # not refused
+    assert set(_file(tmp_path)["reservations"]) == {"a"}
+
+
+def test_huge_reserved_tokens_do_not_refuse_requests(tmp_path: Path) -> None:
+    entry = {"pid": os.getpid(), "tokens": 0, "expires": at(29).timestamp() + 60}
+    raw = json.dumps({"days": {}, "reservations": {"k": entry}})
+    raw = raw.replace('"tokens": 0', '"tokens": 1' + "0" * 400)  # an integer json reads exactly
+    (tmp_path / "usage.json").write_text(raw)
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.reserve(key="a", tokens=10, limit=100, ttl_s=60.0)
+
+
+def test_a_ttl_longer_than_the_bound_is_clamped(tmp_path: Path) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.reserve(key="a", tokens=1, limit=None, ttl_s=10 * 3600.0)
+    entry = _file(tmp_path)["reservations"]["a"]
+    assert entry["expires"] == at(29).timestamp() + usage.MAX_RESERVATION_S
+    assert store.reserved_tokens() == 1  # its own entry is never implausible

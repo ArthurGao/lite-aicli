@@ -7,7 +7,8 @@ processes and several store instances agree; `today` and `reserved_tokens` read 
 so readers never wait behind each other.
 
 A reservation is `{key: {"pid", "tokens", "expires"}}`. It is stale, and ignored and dropped on the
-next write, once `expires` (a POSIX time from the store's clock) has passed or its process is gone.
+next write, once `expires` (a POSIX time from the store's clock) has passed or lies more than
+`MAX_RESERVATION_S` ahead, or its process is gone. A malformed entry is dropped when read.
 """
 
 from __future__ import annotations
@@ -49,6 +50,10 @@ class ReservationSnapshot:
 
 
 _PID_MAX = 2**31 - 1  # os.kill raises OverflowError past a C int
+# Bounds of a plausible reservation: none lives longer than this from now (every write clamps its
+# ttl to it; a longer one in the file is stale), and none holds more tokens than this.
+MAX_RESERVATION_S = 2 * 3600
+MAX_RESERVED_TOKENS = 10**12
 
 
 def pid_alive(pid: int) -> bool:
@@ -117,24 +122,37 @@ def _parse(text: str) -> _State:
 
 
 def _parse_reservations(raw: object) -> dict[str, _Reservation]:
-    """The well-formed entries; anything else (an older file has none) is dropped, not corrupt."""
+    """The well-formed entries; anything else (an older file has none) is dropped, not corrupt.
+
+    Never raises, whatever JSON value `raw` is.
+    """
     if not isinstance(raw, dict):
         return {}
     out: dict[str, _Reservation] = {}
     for key, entry in raw.items():
-        if not isinstance(entry, dict):
-            continue
-        pid, tokens, expires = entry.get("pid"), entry.get("tokens"), entry.get("expires")
-        if type(pid) is not int or not 1 <= pid <= _PID_MAX:
-            continue
-        if type(tokens) is not int or tokens < 0:
-            continue
-        if isinstance(expires, bool) or not isinstance(expires, int | float):
-            continue
-        if not math.isfinite(expires) or expires < 0:
-            continue
-        out[str(key)] = _Reservation(pid, tokens, float(expires))
+        try:
+            reservation = _reservation(entry)
+        except (OverflowError, ValueError, TypeError):
+            reservation = None
+        if reservation is not None:
+            out[str(key)] = reservation
     return out
+
+
+def _reservation(entry: object) -> _Reservation | None:
+    if not isinstance(entry, dict):
+        return None
+    pid, tokens, expires = entry.get("pid"), entry.get("tokens"), entry.get("expires")
+    if type(pid) is not int or not 1 <= pid <= _PID_MAX:
+        return None
+    if type(tokens) is not int or not 0 <= tokens <= MAX_RESERVED_TOKENS:
+        return None
+    if isinstance(expires, bool) or not isinstance(expires, int | float):
+        return None
+    when = float(expires)  # OverflowError for an integer past the float range
+    if not math.isfinite(when) or when < 0:
+        return None
+    return _Reservation(pid, tokens, when)
 
 
 class UsageStore:
@@ -187,7 +205,7 @@ class UsageStore:
                     if changed:
                         self._save(state)
                     return False
-            state.reservations[key] = _Reservation(os.getpid(), tokens, now + ttl_s)
+            state.reservations[key] = _Reservation(os.getpid(), tokens, now + _ttl(ttl_s))
             self._save(state)
         return True
 
@@ -200,7 +218,7 @@ class UsageStore:
         date = self._date()
         with self._locked():
             state, now, _ = self._read_live()
-            state.reservations[key] = _Reservation(os.getpid(), tokens, now + ttl_s)
+            state.reservations[key] = _Reservation(os.getpid(), tokens, now + _ttl(ttl_s))
             self._save(state)
         return ReservationSnapshot(
             state.days.get(date, (0, 0))[1],
@@ -325,9 +343,14 @@ class UsageStore:
             os.close(dir_fd)
 
 
+def _ttl(ttl_s: float) -> float:
+    return min(ttl_s, MAX_RESERVATION_S)
+
+
 def _live(reservation: _Reservation, now: float) -> bool:
-    # looked up through the module so a test can stand in for another process
-    return reservation.expires > now and pid_alive(reservation.pid)
+    # pid_alive is looked up through the module so a test can stand in for another process
+    plausible = now < reservation.expires <= now + MAX_RESERVATION_S
+    return plausible and pid_alive(reservation.pid)
 
 
 def _check(**values: object) -> None:

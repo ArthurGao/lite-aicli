@@ -556,6 +556,16 @@ class _Wrapped:
             except Exception as exc:
                 _log.warning("closing an upstream reply failed (%s)", type(exc).__name__)
 
+    def _usage_so_far(self) -> int:
+        """What a trusted upstream says the run used so far (0 when it says nothing): the running
+        amount, in the cut check and the reservation, is never below it - the same rule as the
+        end of a run that did not finish."""
+        if not self._flight.trust_usage or self._inner.usage is None:
+            return 0
+        own = self._inner.usage()
+        total = own.total_tokens if own is not None else None
+        return total if type(total) is int and total >= 0 else 0
+
     def _reported(self) -> int | None:
         """The reply's total tokens: the upstream's own count, else what the body reported.
 
@@ -583,7 +593,9 @@ class _Wrapped:
     def _take(self, chunk: bytes) -> None:
         self._reply_bytes += len(chunk)
         self._scan.feed(chunk)
-        self._flight.estimate = estimate_tokens(self._bytes + self._scan.counted())
+        self._flight.estimate = max(
+            estimate_tokens(self._bytes + self._scan.counted()), self._usage_so_far()
+        )
         if self._layer._config.log_bodies and len(self._log_reply) < _LOG_REPLY_LIMIT:
             self._log_reply += chunk[: _LOG_REPLY_LIMIT - len(self._log_reply)]
         if self._reply_bytes > self._layer._limits.max_reply_bytes:

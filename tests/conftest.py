@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import socket
 from collections.abc import Iterator
 from typing import Any
@@ -11,6 +12,28 @@ import pytest
 from tests.fakes import RecordingTransport
 
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+_LAYER_LOGGER = "lite_aicli.upstreams.layer"
+
+
+@pytest.fixture(autouse=True)
+def _no_unexpected_layer_warnings(
+    request: pytest.FixtureRequest, caplog: pytest.LogCaptureFixture
+) -> Iterator[None]:
+    """Fails a test on a WARNING from the layer it did not expect: the layer's single end never
+    raises, so a programming error there would otherwise pass silently. A test that expects one
+    is marked `layer_warnings`."""
+    yield
+    if request.node.get_closest_marker("layer_warnings") is not None:
+        return
+    unexpected = [
+        f"{r.levelname}: {r.getMessage()}"
+        for r in caplog.get_records("call")
+        if r.name == _LAYER_LOGGER and r.levelno >= logging.WARNING
+    ]
+    if unexpected:
+        pytest.fail(f"unexpected warnings from the layer: {unexpected}", pytrace=False)
 
 
 @pytest.fixture(autouse=True)

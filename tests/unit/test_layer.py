@@ -261,6 +261,7 @@ async def test_cli_upstream_second_request_is_busy_at_once(tmp_path: Path) -> No
 # --- step 7: counting -----------------------------------------------------------------------------
 
 
+@pytest.mark.layer_warnings  # provokes a usage failure on purpose
 async def test_request_that_cannot_be_counted_is_refused(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -544,6 +545,7 @@ async def test_early_close_is_logged_as_closed(tmp_path: Path) -> None:
     assert env.store.today().tokens == estimate_tokens(len(body()) + 3)
 
 
+@pytest.mark.layer_warnings  # provokes a usage failure on purpose
 async def test_failed_final_accounting_does_not_fail_a_delivered_reply(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -766,6 +768,7 @@ async def test_tokens_added_in_this_process_are_seen_without_a_reread(tmp_path: 
     await reply_b.aclose()
 
 
+@pytest.mark.layer_warnings  # provokes a usage failure on purpose
 async def test_usage_store_failure_mid_stream_cuts_with_usage_unavailable(tmp_path: Path) -> None:
     env = Env(tmp_path, config(a_concurrency=1, limits={"daily_tokens": 10_000}))
     feed = Feed(_delta("a"), end=False, headers=SSE)
@@ -1055,6 +1058,7 @@ async def test_a_busy_refusal_gives_its_reservation_back(tmp_path: Path) -> None
     assert env.store.reserved_tokens() == 0
 
 
+@pytest.mark.layer_warnings  # provokes a usage failure on purpose
 async def test_a_reservation_that_cannot_be_written_is_usage_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1221,6 +1225,7 @@ async def test_a_reservation_with_a_huge_pid_does_not_break_the_layer(tmp_path: 
     assert "k" not in json.loads((env.state / "usage.json").read_text()).get("reservations", {})
 
 
+@pytest.mark.layer_warnings  # provokes a usage failure on purpose
 async def test_finish_never_raises_whatever_the_usage_write_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1418,3 +1423,53 @@ async def test_other_keys_in_response_format_and_stream_options_pass(tmp_path: P
     env = Env(tmp_path)
     await drain(await env.layer.open(raw))
     assert env.a.calls[0][0] == raw
+
+
+# --- round 3: the mid-stream cut uses the run's usage so far -----------------------------------
+
+
+async def test_a_cli_stream_is_cut_when_its_usage_so_far_reaches_the_cap(tmp_path: Path) -> None:
+    from claude_agent_sdk import TextBlock
+
+    from tests.fakes import assistant, message_start, result, stream_text
+
+    fq = FakeQuery(
+        [
+            init_message("none"),
+            message_start(input_tokens=5, cache_read_input_tokens=19_000),
+            stream_text("He"),
+            stream_text("llo"),
+            assistant(TextBlock("Hello")),
+            result(usage={"input_tokens": 19_005, "output_tokens": 2}),
+        ]
+    )
+    layer = _cli_layer_with(tmp_path, fq, {"daily_tokens": 10_000})
+    reply = await layer.open(_cli_raw(stream=True))  # the body's estimate is far below the cap
+    got: list[bytes] = []
+    with pytest.raises(OverLimit):
+        async for chunk in reply.chunks:
+            got.append(chunk)
+    assert got == []  # cut at the first chunk, when message_start's count is already known
+    await reply.aclose()
+    await layer.aclose()
+    assert _counted(tmp_path)[0] == 19_005
+    assert fq.closed
+
+
+async def test_the_reservation_carries_the_usage_so_far(tmp_path: Path) -> None:
+    from tests.fakes import message_start, stream_text
+
+    fq = FakeQuery(
+        [
+            init_message("none"),
+            message_start(input_tokens=5, cache_read_input_tokens=900),
+            stream_text("He"),
+        ],
+        hang=True,
+    )
+    layer = _cli_layer_with(tmp_path, fq, {"daily_tokens": 100_000})
+    reply = await layer.open(_cli_raw(stream=True))
+    await reply.chunks.__anext__()
+    assert UsageStore(tmp_path / "s", Clock(at(29))).reserved_tokens() == 905
+    await reply.aclose()
+    await layer.aclose()
