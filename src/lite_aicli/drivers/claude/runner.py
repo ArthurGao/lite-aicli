@@ -210,6 +210,12 @@ class ClaudeRunner:
                 f"claude-agent-sdk call exceeded timeout_s={self._options.timeout_s}",
             ) from None
         except ClaudeSDKError as exc:
+            if isinstance(exc, ResultError) and exc.api_error_status == 429:
+                raise DriverError(
+                    429,
+                    "liteaicli_upstream_quota",
+                    "Claude subscription refused the call: HTTP 429",
+                ) from None
             # from None: the SDK's own text can quote the prompt or the CLI's output.
             raise _upstream(f"claude-agent-sdk failed: {_why(exc)}") from None
 
@@ -233,7 +239,7 @@ def _sdk_options(
         # Structured output goes through the CLI's StructuredOutput tool: an answer off the
         # schema is retried in another turn (llm-gateway measured max_turns=1 failing ~1 in 5
         # with error_max_turns, 2026-11-22), so it gets two more.
-        max_turns=(2 if tools else 1) + (STRUCTURED_RETRIES if schema else 0),
+        max_turns=(2 if tools else 1) + (STRUCTURED_RETRIES if schema is not None else 0),
         system_prompt=prompt.system_prompt,
         setting_sources=[],
         skills=[],
@@ -244,7 +250,7 @@ def _sdk_options(
         verbatim_prompts=True,
         cwd=cwd,
         model=model,
-        output_format={"type": "json_schema", "schema": schema} if schema else None,
+        output_format={"type": "json_schema", "schema": schema} if schema is not None else None,
         include_partial_messages=partial,
     )
 

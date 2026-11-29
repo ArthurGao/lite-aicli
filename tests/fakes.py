@@ -30,13 +30,22 @@ class FakeQuery:
 
     `closed` is set in the generator's `finally`, so it is True only once the generator was
     exhausted, closed (`aclose()`) or cancelled. `hang=True` waits forever after the messages,
-    like a CLI that never finishes; `delay` waits before the first message.
+    like a CLI that never finishes; `delay` waits before the first message; `raises` is raised
+    when the fake is iterated, after the call is recorded and before anything is yielded.
     """
 
-    def __init__(self, messages: Sequence[Message], *, hang: bool = False, delay: float = 0):
+    def __init__(
+        self,
+        messages: Sequence[Message],
+        *,
+        hang: bool = False,
+        delay: float = 0,
+        raises: BaseException | None = None,
+    ):
         self.messages = tuple(messages)
         self.hang = hang
         self.delay = delay
+        self.raises = raises
         self.calls: list[dict[str, Any]] = []
         self.started = anyio.Event()
         self.closed = False
@@ -62,6 +71,8 @@ class FakeQuery:
         self.peak = max(self.peak, self.active)
         self.started.set()
         try:
+            if self.raises is not None:
+                raise self.raises
             await anyio.sleep(self.delay)
             for message in self.messages:
                 yield message

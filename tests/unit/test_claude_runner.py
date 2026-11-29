@@ -189,6 +189,15 @@ async def test_turn_limit_follows_the_request_shape(tools: int, schema: bool, tu
     assert fq.options.max_turns == turns
 
 
+async def test_an_empty_schema_is_still_a_schema() -> None:
+    fq = FakeQuery([INIT, result(structured={})])
+
+    await make(fq).run(PROMPT, "m", schema={})
+
+    assert fq.options.output_format == {"type": "json_schema", "schema": {}}
+    assert fq.options.max_turns == 1 + STRUCTURED_RETRIES == 3
+
+
 async def test_the_cwd_is_a_fresh_empty_directory_removed_afterwards() -> None:
     seen: list[tuple[str, bool, list[str]]] = []
 
@@ -805,6 +814,23 @@ async def test_a_result_error_says_why_without_the_prompt() -> None:
     assert info.value.message == (
         "claude-agent-sdk failed: ResultError (error_during_execution, api_error (HTTP 529))"
     )
+    assert "secret" not in str(info.value)
+
+
+async def test_a_result_error_with_status_429_is_a_quota_error() -> None:
+    data = {"subtype": "success", "api_error_status": 429, "result": "API Error: secret words"}
+    fq = FakeQuery([], raises=ResultError("failed: secret", data=data, exit_code=1))
+
+    with pytest.raises(DriverError) as info:
+        await make(fq).run(PROMPT, "m")
+
+    assert (info.value.status, info.value.type, info.value.message) == (
+        429,
+        "liteaicli_upstream_quota",
+        "Claude subscription refused the call: HTTP 429",
+    )
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__
     assert "secret" not in str(info.value)
 
 
