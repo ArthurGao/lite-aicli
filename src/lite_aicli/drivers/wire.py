@@ -32,6 +32,10 @@ IGNORABLE: frozenset[str] = frozenset(
 )
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
+# A function name as the Chat Completions API allows it. Names reach the CLI's --allowedTools,
+# where commas and parentheses are delimiters, so nothing else may pass.
+_FUNCTION_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_NAME_RULE = "must be 1-64 letters, digits, '_' or '-'"
 
 
 @dataclass(frozen=True)
@@ -111,8 +115,8 @@ def _tool_calls(raw: Any, field: str) -> tuple[ToolCall, ...]:
         cid, name, args = item.get("id"), fn.get("name"), fn.get("arguments")
         if not isinstance(cid, str) or not cid:
             raise _bad(f"{at}.id", "must be a non-empty string")
-        if not isinstance(name, str) or not name:
-            raise _bad(f"{at}.function.name", "must be a non-empty string")
+        if not isinstance(name, str) or not _FUNCTION_NAME.fullmatch(name):
+            raise _bad(f"{at}.function.name", _NAME_RULE)
         try:
             parsed = json.loads(args) if isinstance(args, str) else None
         except (ValueError, RecursionError):  # deep nesting raises RecursionError
@@ -131,9 +135,16 @@ def _tools(raw: Any) -> tuple[ToolSpec, ...]:
         if not isinstance(item, Mapping) or item.get("type") != "function":
             raise _unsupported(f"tools[{i}].type (only 'function' tools)")
         fn = item.get("function")
-        if not isinstance(fn, Mapping) or not isinstance(fn.get("name"), str) or not fn["name"]:
+        name = fn.get("name") if isinstance(fn, Mapping) else None
+        if not isinstance(fn, Mapping) or not isinstance(name, str):
             raise _bad(f"tools[{i}].function.name", "must be a non-empty string")
-        description = fn.get("description", "")
+        if not _FUNCTION_NAME.fullmatch(name):
+            raise _bad(f"tools[{i}].function.name", _NAME_RULE)
+        if any(s.name == name for s in specs):
+            raise _bad(f"tools[{i}].function.name", "must be unique")
+        description = fn.get("description")
+        if description is None:
+            description = ""
         parameters = fn.get("parameters")
         if parameters is None:
             parameters = {"type": "object", "properties": {}}
@@ -141,7 +152,7 @@ def _tools(raw: Any) -> tuple[ToolSpec, ...]:
             raise _bad(f"tools[{i}].function.description", "must be a string")
         if not isinstance(parameters, Mapping):
             raise _bad(f"tools[{i}].function.parameters", "must be an object")
-        specs.append(ToolSpec(fn["name"], description, dict(parameters)))
+        specs.append(ToolSpec(name, description, dict(parameters)))
     return tuple(specs)
 
 
@@ -177,6 +188,8 @@ def _check_unsupported_fields(body: Mapping[str, Any]) -> None:
 
 
 def parse_request(body: Mapping[str, Any]) -> ChatRequest:
+    if not isinstance(body, Mapping):  # a JSON body may be any value
+        raise _bad("request", "must be an object")
     model = body.get("model")
     if not isinstance(model, str) or not model:
         raise _bad("model", "must be a non-empty string")
@@ -238,6 +251,8 @@ def parse_request(body: Mapping[str, Any]) -> ChatRequest:
 
 
 def ignored_params(body: Mapping[str, Any]) -> tuple[str, ...]:
+    if not isinstance(body, Mapping):  # parse_request refuses it; nothing is ignored
+        return ()
     names = {k for k in IGNORABLE if body.get(k) is not None}
     choice = body.get("tool_choice")
     if choice == "required" or isinstance(choice, Mapping):

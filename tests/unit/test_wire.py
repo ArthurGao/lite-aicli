@@ -460,3 +460,87 @@ def test_deeply_nested_tool_call_arguments_are_a_400_not_a_recursion_error(argum
         ],
     }
     fails(body, "invalid_request_error", "messages[1].tool_calls[0].function.arguments")
+
+
+# --- tool names (they reach the CLI's --allowedTools, where , and ( ) are delimiters) ---------
+
+
+def tool(name: Any, **fn: Any) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name, **fn}}
+
+
+@pytest.mark.parametrize(
+    "name", ["a,Bash(x)", "f(x)", "a b", "", "x" * 65, "ä", "a.b", "a:b", 3, None]
+)
+def test_a_tool_name_outside_the_pattern_is_a_400_that_does_not_echo_it(name: Any) -> None:
+    error = fails(req(tools=[FN, tool(name)]), "invalid_request_error", "tools[1].function.name")
+    if isinstance(name, str) and name:
+        assert name not in error.message
+
+
+def test_a_duplicate_tool_name_is_a_400() -> None:
+    error = fails(req(tools=[FN, tool("g"), tool("f")]), "invalid_request_error", "tools[2]")
+    assert error.message == "tools[2].function.name: must be unique"
+
+
+def test_a_valid_name_with_dash_and_underscore_and_64_characters_is_kept() -> None:
+    names = ["get-weather_2", "x" * 64]
+    r = parse_request(req(tools=[tool(n) for n in names]))
+    assert [t.name for t in r.tools] == names
+
+
+def test_a_null_description_is_empty() -> None:
+    r = parse_request(req(tools=[tool("f", description=None)]))
+    assert r.tools == (ToolSpec("f", "", {"type": "object", "properties": {}}),)
+
+
+@pytest.mark.parametrize("name", ["a,Bash(x)", "a b", "x" * 65])
+def test_a_history_call_name_outside_the_pattern_is_a_400(name: str) -> None:
+    body = {
+        "model": "m",
+        "messages": [USER, {"role": "assistant", "content": None, "tool_calls": [
+            call("c1", "f", "{}"), call("c2", name, "{}")]}, USER],
+    }  # fmt: skip
+    error = fails(body, "invalid_request_error", "messages[1].tool_calls[1].function.name")
+    assert name not in error.message
+
+
+# --- structure errors ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        (
+            {"model": "m", "messages": [USER, {"role": "assistant", "tool_calls": "x"}, USER]},
+            "messages[1].tool_calls: must be a list",
+        ),
+        (
+            {"model": "m", "messages": [USER, {"role": "assistant", "tool_calls": [
+                {"type": "function", "function": {"name": "f", "arguments": "{}"}}]}, USER]},
+            "messages[1].tool_calls[0].id: must be a non-empty string",
+        ),
+        (req(tools="x"), "tools: must be a list"),
+        (req(tools={"a": 1}), "tools: must be a list"),
+        ({"model": "m", "messages": [USER, "hi"]}, "messages[1]: must be an object"),
+    ],
+    ids=["tool-calls-not-a-list", "call-without-id", "tools-a-string", "tools-an-object",
+         "message-not-an-object"],
+)  # fmt: skip
+def test_structure_errors_name_the_field(body: dict[str, Any], field: str) -> None:
+    error = fails(body, "invalid_request_error", field)
+    assert error.message == field
+
+
+# --- the request itself -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [[], "x", None, 3])
+def test_a_request_that_is_not_an_object_is_a_400(body: Any) -> None:
+    error = fails(body, "invalid_request_error", "request")
+    assert error.message == "request: must be an object"
+
+
+@pytest.mark.parametrize("body", [[], "x", None, 3])
+def test_ignored_params_of_a_request_that_is_not_an_object_is_empty(body: Any) -> None:
+    assert ignored_params(body) == ()
