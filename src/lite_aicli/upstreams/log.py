@@ -41,7 +41,10 @@ class UsageLog:
         ensure_private_dir(self._dir)
         fd = os.open(self._dir / _FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, line.encode("utf-8"))
+            os.fchmod(fd, 0o600)
+            data = memoryview(line.encode("utf-8"))
+            while data:
+                data = data[os.write(fd, data) :]
         finally:
             os.close(fd)
 
@@ -49,7 +52,7 @@ class UsageLog:
 def _entry(line: str) -> LogEntry | None:
     try:
         return LogEntry(**json.loads(line))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
 
 

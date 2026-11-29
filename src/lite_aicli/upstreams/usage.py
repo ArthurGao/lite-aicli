@@ -63,7 +63,7 @@ def _parse(text: str) -> dict[str, tuple[int, int]]:
                     raise _Corrupt
             out[str(date)] = (requests, tokens)
         return out
-    except (ValueError, KeyError, TypeError, _Corrupt):
+    except (ValueError, KeyError, TypeError, RecursionError, _Corrupt):
         raise _Corrupt from None
 
 
@@ -86,6 +86,9 @@ class UsageStore:
         return DayUsage(date, *days.get(date, (0, 0)))
 
     def add(self, *, requests: int = 0, tokens: int = 0) -> DayUsage:
+        for name, value in (("requests", requests), ("tokens", tokens)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative int")
         date = self._clock().date().isoformat()
         with self._locked():
             days = self._load()
@@ -129,15 +132,26 @@ class UsageStore:
 
     def _save(self, days: dict[str, tuple[int, int]]) -> None:
         payload = {"days": {d: {"requests": r, "tokens": t} for d, (r, t) in sorted(days.items())}}
+        for leftover in self._dir.glob(
+            "usage.json.*.tmp"
+        ):  # from a crashed writer; we hold the lock
+            leftover.unlink(missing_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._dir, prefix="usage.json.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
+                f.flush()
+                os.fsync(f.fileno())
             os.chmod(tmp, 0o600)
             os.replace(tmp, self._path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+        dir_fd = os.open(self._dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 class _FileLock:
@@ -146,8 +160,14 @@ class _FileLock:
         self._fd = -1
 
     def __enter__(self) -> None:
-        self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(fd, 0o600)  # the umask may have narrowed the creation mode
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
 
     def __exit__(self, *exc: object) -> None:
         try:

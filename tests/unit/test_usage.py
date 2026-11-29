@@ -1,5 +1,7 @@
+import fcntl
 import json
 import logging
+import os
 import stat
 import threading
 from datetime import datetime, timedelta, timezone
@@ -72,7 +74,7 @@ def test_midnight_rollover_uses_the_local_day_and_keeps_the_old_day(tmp_path: Pa
 
 
 def test_day_is_the_local_date_not_utc(tmp_path: Path) -> None:
-    # 23:30 at UTC+10 on the 29th is the 29th 13:30 UTC; 00:30 on the 30th is the 29th 14:30 UTC.
+    # 00:30 on the 30th at UTC+10 is 14:30 UTC on the 29th; the local date is the 30th.
     store = UsageStore(tmp_path, Clock(at(30, 0, 30)))
     assert store.today().date == "2026-11-30"
 
@@ -155,3 +157,83 @@ def test_a_second_corruption_in_the_same_store_is_moved_aside_but_not_warned_aga
         store.today()
     assert len(caplog.records) == 1
     assert len([p for p in tmp_path.iterdir() if "corrupt" in p.name]) == 2
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"tokens": -10}, {"requests": -1}, {"tokens": 1.5}, {"requests": True}, {"tokens": "3"}],
+)
+def test_add_rejects_bad_deltas_and_leaves_the_file_untouched(
+    tmp_path: Path, kwargs: dict[str, object]
+) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.add(requests=1, tokens=5)
+    before = (tmp_path / "usage.json").read_bytes()
+    with pytest.raises(ValueError):
+        store.add(**kwargs)  # type: ignore[arg-type]
+    assert (tmp_path / "usage.json").read_bytes() == before
+    assert store.today() == DayUsage("2026-11-29", 1, 5)
+    assert not [p for p in tmp_path.iterdir() if "corrupt" in p.name]
+
+
+def test_save_fsyncs_the_temp_file_and_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+    real = os.fsync
+
+    def spy(fd: int) -> None:
+        calls.append(fd)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    UsageStore(tmp_path, Clock(at(29))).add(requests=1)
+    assert len(calls) == 2
+
+
+def test_leftover_temp_files_are_swept_on_save(tmp_path: Path) -> None:
+    (tmp_path / "usage.json.abc123.tmp").write_text("half")
+    (tmp_path / "other.tmp").write_text("keep")
+    UsageStore(tmp_path, Clock(at(29))).add(requests=1)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "other.tmp",
+        "usage.json",
+        "usage.json.lock",
+    ]
+
+
+def test_lock_fd_is_closed_when_flock_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(*a: object, **k: object) -> int:
+        fd = real_open(*a, **k)  # type: ignore[arg-type]
+        opened.append(fd)
+        return fd
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def boom(fd: int, op: int) -> None:
+        raise OSError("flock failed")
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(fcntl, "flock", boom)
+    with pytest.raises(OSError, match="flock failed"):
+        UsageStore(tmp_path, Clock(at(29))).add(requests=1)
+    lock_fds = opened[-1:]
+    assert lock_fds and lock_fds[0] in closed
+
+
+def test_modes_hold_under_a_strict_umask(tmp_path: Path) -> None:
+    old = os.umask(0o277)
+    try:
+        UsageStore(tmp_path / "s", Clock(at(29))).add(requests=1)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "s" / "usage.json.lock").stat().st_mode) == 0o600

@@ -1,6 +1,9 @@
 import json
+import os
 import stat
 from pathlib import Path
+
+import pytest
 
 from lite_aicli.upstreams.log import LogEntry, UsageLog, read_tail
 
@@ -74,5 +77,30 @@ def test_read_tail_skips_lines_that_are_not_entries(tmp_path: Path) -> None:
     log.write(entry(status=201))
     with (tmp_path / "log.jsonl").open("a") as f:
         f.write("not json\n[1]\n" + json.dumps({"time": "x"}) + "\n\n")
+    log.write(entry(status=202))
+    assert [e.status for e in read_tail(tmp_path, 5)] == [201, 202]
+
+
+def test_write_loops_over_short_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real(fd, bytes(data[:7])))
+    UsageLog(tmp_path).write(entry(status=203))
+    assert [e.status for e in read_tail(tmp_path, 5)] == [203]
+
+
+def test_log_file_mode_holds_under_a_strict_umask(tmp_path: Path) -> None:
+    old = os.umask(0o277)
+    try:
+        UsageLog(tmp_path / "s").write(entry())
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "s" / "log.jsonl").stat().st_mode) == 0o600
+
+
+def test_read_tail_survives_a_deeply_nested_line(tmp_path: Path) -> None:
+    log = UsageLog(tmp_path)
+    log.write(entry(status=201))
+    with (tmp_path / "log.jsonl").open("a") as f:
+        f.write("[" * 200000 + "\n")
     log.write(entry(status=202))
     assert [e.status for e in read_tail(tmp_path, 5)] == [201, 202]
