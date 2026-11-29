@@ -6,7 +6,7 @@ CLI 2.1.310):
   child. It is always closed here, under a shielded cancel scope, on every way out.
 - The child env is os.environ + options.env, built inside SubprocessCLITransport.connect();
   options.env cannot delete a variable. ScrubbedEnvTransport therefore prefixes the command with
-  `env -u ...`, so the variables that would switch billing or endpoint are absent from the CLI
+  `env -u ...`, so every Anthropic / Claude Code variable but the sign-in is absent from the CLI
   process without touching this process's environment (POSIX only).
 - Isolation: tools=[] (no built-in tool), permission_mode="dontAsk", a fixed max_turns,
   setting_sources=[] (no user / project / local settings, so no CLAUDE.md, hooks or configured
@@ -60,13 +60,27 @@ from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude.prompt import SdkPrompt
 from lite_aicli.drivers.wire import ToolCall, ToolSpec
 
-# Never in the CLI's environment, or the call bills the API or goes elsewhere (design §5.4):
-# these three are always unset, and so is every variable present whose name has one of the
-# prefixes (provider switches such as CLAUDE_CODE_USE_BEDROCK, other Anthropic endpoints and
-# keys). The rule is a prefix, not a list, because the CLI keeps adding such variables.
-# CLAUDE_CODE_OAUTH_TOKEN is a subscription sign-in and stays.
+# Never in the CLI's environment (design §5.4): the CLI reads billing, endpoint, provider,
+# plugin, settings and OAuth configuration from many variables, and keeps adding names, so the
+# rule is inverted: these three are always unset, and so is every variable present that is named
+# CLAUDECODE or starts with one of the prefixes, except the names in KEPT_ENV.
 SCRUBBED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
-SCRUBBED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
+SCRUBBED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDE_")
+SCRUBBED_NAMES = ("CLAUDECODE",)
+# The sign-in (CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CONFIG_DIR) and the names the SDK itself sets for
+# the child in connect() (verified: claude-agent-sdk 0.2.174, subprocess_cli.py): `env -u` acts on
+# the merged environment, so unsetting one of these would strip the SDK's own value whenever the
+# parent also has the name. CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING is set by the SDK only when
+# enable_file_checkpointing is on, which the runner never asks for, so it is not kept.
+KEPT_ENV = frozenset(
+    {
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_AGENT_SDK_VERSION",
+        "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+    }
+)
 # apiKeySource values (SystemMessage init) under which a run may go on: an allowlist, so a value
 # the CLI adds later is refused. "none" means no API key is in use (a claude.ai sign-in); the
 # bundled CLI 2.1.310 also reports ANTHROPIC_API_KEY, apiKeyHelper and "/login managed key" (a
@@ -138,7 +152,9 @@ class ScrubbedEnvTransport(SubprocessCLITransport):
 
 
 def _scrubbed(name: str) -> bool:
-    return name in SCRUBBED_ENV or name.startswith(SCRUBBED_PREFIXES)
+    if name in KEPT_ENV:
+        return False
+    return name in SCRUBBED_ENV or name in SCRUBBED_NAMES or name.startswith(SCRUBBED_PREFIXES)
 
 
 class ClaudeRunner:

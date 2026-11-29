@@ -34,7 +34,10 @@ from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude import runner as runner_module
 from lite_aicli.drivers.claude.prompt import SdkPrompt
 from lite_aicli.drivers.claude.runner import (
+    KEPT_ENV,
     SCRUBBED_ENV,
+    SCRUBBED_NAMES,
+    SCRUBBED_PREFIXES,
     STRUCTURED_RETRIES,
     SUBSCRIPTION_KEY_SOURCES,
     TOOL_PREFIX,
@@ -78,6 +81,17 @@ async def collect(gen: AsyncGenerator[TextDelta | RunResult, None]) -> list[Text
 def test_the_published_constants() -> None:
     assert SCRUBBED_ENV == ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
     assert frozenset({"none"}) == SUBSCRIPTION_KEY_SOURCES
+    assert SCRUBBED_PREFIXES == ("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDE_")
+    assert SCRUBBED_NAMES == ("CLAUDECODE",)
+    assert KEPT_ENV == frozenset(
+        {
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_AGENT_SDK_VERSION",
+            "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+        }
+    )
     assert (TOOL_PREFIX, STRUCTURED_RETRIES) == ("mcp__client__", 2)
     assert RunnerOptions() == RunnerOptions(max_concurrency=2, timeout_s=300.0)
 
@@ -282,10 +296,47 @@ def test_the_command_unsets_the_three_variables(monkeypatch: pytest.MonkeyPatch)
 
 
 def _clear_prefixed(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The machine running the tests may carry such variables; each test sets its own.
+    # The machine running the tests may carry such variables (Claude Code itself sets CLAUDECODE
+    # and CLAUDE_CODE_ENTRYPOINT); each test sets its own.
     for name in list(os.environ):
-        if name.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_")):
+        if name == "CLAUDECODE" or name.startswith(("ANTHROPIC_", "CLAUDE_")):
             monkeypatch.delenv(name)
+
+
+def test_the_command_unsets_every_claude_variable_but_the_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_prefixed(monkeypatch)
+    for name, value in {
+        "CLAUDE_CODE_PLUGIN_DIRS": "/tmp/plugins",
+        "CLAUDE_CODE_API_BASE_URL": "http://elsewhere",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH": "/tmp/m.json",
+        "CLAUDECODE": "1",
+        "CLAUDE_FOO": "1",
+        "CLAUDE_CODE_OAUTH_TOKEN": "t",  # kept: the subscription sign-in
+        "CLAUDE_CONFIG_DIR": "/tmp/c",  # kept: where the sign-in lives
+        "CLAUDE_CODE_ENTRYPOINT": "cli",  # kept: the SDK sets it for the child
+        "CLAUDE_AGENT_SDK_VERSION": "0",  # kept: the SDK sets it for the child
+        "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1",  # kept: the SDK sets it for the child
+        "CLAUDIA": "1",  # not matched: no underscore after CLAUDE
+        "UNRELATED": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    cmd = ScrubbedEnvTransport("p", ClaudeAgentOptions(cli_path="/fake/claude"))._build_command()
+
+    prefix = cmd[: cmd.index("/fake/claude")]
+    assert prefix == [
+        "/usr/bin/env",
+        "-u", "ANTHROPIC_API_KEY",
+        "-u", "ANTHROPIC_AUTH_TOKEN",
+        "-u", "ANTHROPIC_BASE_URL",
+        "-u", "CLAUDECODE",
+        "-u", "CLAUDE_CODE_API_BASE_URL",
+        "-u", "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+        "-u", "CLAUDE_CODE_PLUGIN_DIRS",
+        "-u", "CLAUDE_FOO",
+    ]  # fmt: skip
 
 
 def test_the_command_also_unsets_every_provider_switch_and_anthropic_variable(
@@ -337,7 +388,7 @@ def test_the_three_names_are_unset_once_even_when_present(monkeypatch: pytest.Mo
 
 @pytest.mark.parametrize(
     "name", ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
-             "CLAUDE_CODE_USE_BEDROCK"],
+             "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDECODE", "CLAUDE_FOO"],
 )  # fmt: skip
 def test_options_env_may_not_carry_a_scrubbed_name(name: str) -> None:
     # The SDK merges options.env into the child's environment after the command is built, so
@@ -350,7 +401,8 @@ def test_options_env_may_not_carry_a_scrubbed_name(name: str) -> None:
 
 def test_options_env_without_a_scrubbed_name_is_accepted() -> None:
     options = ClaudeAgentOptions(
-        cli_path="/fake/claude", env={"CLAUDE_CODE_OAUTH_TOKEN": "t", "OTHER": "1"}
+        cli_path="/fake/claude",
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDE_CONFIG_DIR": "/c", "CLAUDIA": "1", "O": "1"},
     )
 
     assert "/fake/claude" in ScrubbedEnvTransport("p", options)._build_command()
@@ -369,11 +421,23 @@ def test_the_env_prefix_really_drops_the_variables(monkeypatch: pytest.MonkeyPat
         "CLAUDE_CODE_USE_GATEWAY",
         "ANTHROPIC_VERTEX_BASE_URL",
         "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_PLUGIN_DIRS",
+        "CLAUDE_CODE_API_BASE_URL",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+        "CLAUDECODE",
+        "CLAUDE_FOO",
     )  # design §5.4, written out
+    kept = {
+        "CLAUDE_CODE_OAUTH_TOKEN": "subscription",
+        "CLAUDE_CONFIG_DIR": "/tmp/config",
+        "CLAUDE_CODE_ENTRYPOINT": "sdk-py",
+        "CLAUDIA": "1",
+        "LITEAICLI_TEST_MARKER": "kept",
+    }
     for name in dropped:
         monkeypatch.setenv(name, "should-not-leak")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "subscription")
-    monkeypatch.setenv("LITEAICLI_TEST_MARKER", "kept")
+    for name, value in kept.items():
+        monkeypatch.setenv(name, value)
     cli = "/fake/claude"
     cmd = ScrubbedEnvTransport("p", ClaudeAgentOptions(cli_path=cli))._build_command()
     prefix = cmd[: cmd.index(cli)]
@@ -386,10 +450,7 @@ def test_the_env_prefix_really_drops_the_variables(monkeypatch: pytest.MonkeyPat
     child = json.loads(out.stdout)
     assert [name for name in dropped if name in child] == []
     assert "should-not-leak" not in out.stdout
-    assert (child["CLAUDE_CODE_OAUTH_TOKEN"], child["LITEAICLI_TEST_MARKER"]) == (
-        "subscription",
-        "kept",
-    )
+    assert {name: child.get(name) for name in kept} == kept
 
 
 async def test_the_transport_skips_the_unscrubbed_version_probe(
