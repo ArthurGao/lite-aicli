@@ -52,7 +52,7 @@ def openai_usage(raw: Mapping[str, Any]) -> dict[str, int]:
     }
 
 
-def _count(value: Any) -> int:
+def _count(value: object) -> int:
     """A token count, or 0 for anything that is not one: a finished reply must not fail on it.
 
     A float with an integral value (JSON may carry 12.0) counts; a bool, a string, a negative
