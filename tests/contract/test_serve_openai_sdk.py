@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -83,6 +85,11 @@ def test_a_streamed_completion_iterated_to_the_end(env: Env, sdk: openai.OpenAI)
     assert [e.choices[0].finish_reason for e in events] == [None, None, None, "stop"]
     [(raw, _)] = env.a.calls
     assert json.loads(raw) == {"model": "m1", "messages": MESSAGES, "stream": True}
+    # The server thread frees the slot just after the client has read the last chunk: wait
+    # for it (bounded) instead of reading the count at once, which raced.
+    deadline = time.monotonic() + 5
+    while env.layer._active["a"] != 0 and time.monotonic() < deadline:
+        threading.Event().wait(0.01)
     assert env.layer._active["a"] == 0
 
 

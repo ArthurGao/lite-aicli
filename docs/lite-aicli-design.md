@@ -1,9 +1,10 @@
 # lite-aicli design document
 
-**Status: L2 done (2026-11-30): v0.1.0 released for local use (GitHub Release wheel) — the Claude driver, the
-upstream layer, `Local`, `liteaicli serve` / `status` / `doctor` / `accept-risk`; 1015 tests on fakes, the
-smoke script on the installed wheel, and the live checks on the owner's subscription (§14 L2 record). Next:
-A0–A3, the connector and the hub. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
+**Status: A0–A3 done (2026-11-30): v0.2.0 — the connector (`liteaicli connect`) and the hub (connect
+endpoint, pairing tokens, the OpenAI-compatible facade, `liteaicli hub serve`) on top of L2's v0.1.0 for local
+use (the Claude driver, the upstream layer, `Local`, `serve` / `status` / `doctor` / `accept-risk`); every test
+on fakes and loopback, the smoke script on the installed wheel (§14 A0–A3 record). Next: A4 (host A adopts, in
+its repository), A5, A6, then D0–D1. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
 personal learning web app that brings its own LLM layer (host A below, §12).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
@@ -150,7 +151,9 @@ lite_aicli/
   common.py     ASGI plumbing, error body, bind check, async race   standard library only
 ```
 
-Imports go one way: `drivers` ← `upstreams` ← `local` and `connector`; `protocol` ← `connector` and `hub`.
+Imports go one way: `drivers` ← `upstreams` ← `local` and `connector`; `protocol` ← `upstreams`, `connector`
+and `hub` (`upstreams` takes the shared header rules, strict-JSON helpers and hello's limits from it);
+`common` ← `upstreams`, `local`, `connector` and `hub`.
 `drivers` and `protocol` import nothing else from the package; `local`, `connector` and `hub` never import
 each other; `hub` imports neither `drivers` nor `upstreams` (a host does not install a CLI's SDK). A test
 checks each of these. `common` imports nothing from the package; every layer but `drivers` and `protocol` may
@@ -204,9 +207,16 @@ After the upgrade the connector sends `hello`, the hub answers `welcome`:
 
 `models` comes from the connector's configuration (§5.2): the models the user allows. `features` is what the
 upstream can do: fixed by the driver for a `cli` upstream, configured for an `http` one (an OpenAI-compatible
-endpoint does not report it). At connect time an `http` upstream's models are checked against its
-`GET /v1/models`, and a `cli` upstream's binary against the driver's check (§5.4); the connector refuses to
-start when either fails.
+endpoint does not report it).
+
+*As built (A1)*: the connector does **not** check its upstreams at connect time (the `GET /v1/models` and
+driver checks were dropped: an upstream that is down at connect time may be up by the first request, and
+`liteaicli doctor` runs those checks on demand). It encodes its `hello` once before dialing; a configuration
+the codec would refuse is a configuration error (exit 2), and the configuration itself already refuses what
+`hello` cannot carry (§5.2). On 4426: a hub that knows none of the offered versions selects no subprotocol and
+closes 4426 at once. The connector, seeing no subprotocol, closes 4400 and then reads the close frame the hub
+sent (bounded by its close timeout): a 4426 that came first or crossed its own close stops it (exit 4, §4.5);
+an echo of its 4400, or no close frame, reconnects with backoff.
 
 ### 4.2 Request and reply
 
@@ -216,7 +226,8 @@ hub → connector   {"t":"request","id":"r1","upstream":"claude","method":"POST"
 connector → hub   {"t":"head","id":"r1","status":200,"headers":{…}}
 connector → hub   {"t":"chunk","id":"r1","data":"<utf-8 text>"}        zero or more
 connector → hub   {"t":"end","id":"r1"}
-connector → hub   {"t":"error","id":"r1","code":"…","message":"…"}     ends the request: before `head`, or after it (§4.3)
+connector → hub   {"t":"error","id":"r1","code":"…","status":502,"type":"…","message":"…"}
+                                                                    ends the request: before `head`, or after it (§4.3)
 hub → connector   {"t":"cancel","id":"r1"}
 both              {"t":"ping"} / {"t":"pong"}
 ```
@@ -237,6 +248,14 @@ both              {"t":"ping"} / {"t":"pong"}
 - Either side closes the socket when no frame (including `pong`) arrived for `3 × ping_s`.
 - Limits, checked by the receiver: a frame is at most 9 MiB; a request body at most 8 MiB, in one frame; a
   `chunk` carries at most 64 KiB. A reply has no total limit.
+  *As built*: the body travels as a JSON string, so its escaping counts against the 9 MiB frame: a body under
+  8 MiB whose escaping pushes the frame over 9 MiB cannot be sent, and the facade answers it 413. `hello`
+  carries at most 16 upstreams, 64 models and 8 features each, labels of 1–128 characters without control
+  characters and `max_concurrency` ≤ 1024; the configuration takes these numbers from the codec (§5.2). A
+  `request` path is `/v1` or under it, with no `%`, `;`, `#`, backslash or control character, and its part
+  before `?` must equal its `posixpath.normpath` (no `//`, `.` or `..` segment, no trailing `/`): defense in
+  depth, since the connector compares the raw path to its allowlist exactly and the `http` upstream builds its
+  URL from the configuration.
 - **One slow reader must not stall the socket.** The hub never stops reading the socket: each request has a
   bounded buffer between the socket and the host's HTTP response (4 MiB). When the host reads so slowly that
   the buffer fills, the hub cancels that request alone and cuts its stream (§6.3 `slow_consumer`); pings and
@@ -257,6 +276,14 @@ with `error.type = "liteaicli_<code>"` (§6.3).
 | `upstream_lost` | connector | The local endpoint's reply broke off after `head` (connection reset, read timeout) |
 | `unsupported_body` | connector | Reply is not text (found from the headers before `head`, or from the bytes after it) |
 | `protocol` | either | A frame of a known type that breaks §4 (missing field, over a limit). With an `id` it fails that request only; without one the sender closes the socket with 4400 |
+
+*As built (A0–A2)*: an `error` frame also carries `status` (an integer, 400–599) and `type` (the library
+error's type string), and the codes extend this list with `bad_request`, `model_not_allowed`,
+`unsupported_feature`, `usage_unavailable` and `upstream_error`, one per L1 error the upstream layer can raise.
+The connector fills `status` and `type` from its own error; **the hub ignores a frame's `status`, `type` and
+`message`** and answers from its own table, one fixed status, `liteaicli_<code>` type and message per code
+(§6.3): a connector that holds a stolen token must not choose what the host's code sees, nor inject text into
+the host's errors.
 
 An HTTP error from the upstream is **not** an `error` frame: it is a normal `head` with that status, passed
 through, so the host sees the upstream's own 429 or 400 unchanged.
@@ -285,8 +312,8 @@ apply to both entrances. §5.6 is the local entrance.
 
 ### 5.1 Lifecycle
 
-`liteaicli connect` reads its configuration, checks each upstream (`GET /v1/models`), connects and serves
-until stopped. On a dropped connection it reconnects with exponential backoff (1 s doubling to 60 s, with
+`liteaicli connect` reads its configuration, connects and serves until stopped (it does not check its
+upstreams first, §4.1). On a dropped connection it reconnects with exponential backoff (1 s doubling to 60 s, with
 jitter) and never gives up, except on the close codes that §4.5 marks "stops": a revoked token will not come
 back, and a connector that was replaced must not fight the one that replaced it (two holders of one token
 would otherwise knock each other off every second). The message for 4001 says that another connector took
@@ -295,6 +322,26 @@ when the socket drops are abandoned (the upstream call is cancelled).
 
 It is a foreground process. Running it at login (launchd, systemd user unit) is documented in the README,
 not automated.
+
+*As built (A1)*:
+
+- **No proxy support**: the dial never goes through an environment or system proxy (`proxy=None`; websockets
+  would read both by default), as the `http` upstream never trusts the environment. Proxy support would need a
+  configuration key of its own; until then a user behind a mandatory proxy cannot connect. Redirects are
+  refused.
+- **Backoff resets only after a stable link**: the attempt counter goes back to 1 s only when the link stayed
+  up 60 s from its `welcome` (measured to the moment the drop was detected, up to 3 × `ping_s` late); a hub
+  that welcomes and drops at once is redialled with growing delays, not every second.
+- The connector's own timers clamp `ping_s` to 60 s (the hub may name up to 3600). websockets' own keepalive
+  runs at that interval; every send carries a deadline of 3 × `ping_s` whose expiry closes the socket.
+- SIGINT or SIGTERM stops it cleanly (exit 0) within a bounded shutdown (the close grace plus 2 s); a **second
+  signal exits at once** with 128 + its number.
+- **`connector.json`**: on each transition `connect` rewrites `<state dir>/connector.json` (mode 600, atomic
+  replace) with its `pid`, the `hub` URL (without user information, query or fragment), `state`
+  (`connected`, `reconnecting` or `stopped`), `since` and the `account` from `welcome`. `liteaicli status`
+  prints `connector: connected to <hub> as <account> since <time>`, `reconnecting to <hub> since <time>`, or
+  `not running` (no file, a dead pid, or `stopped`). It never holds the token. After a crash the file stays
+  until its pid is gone.
 
 ### 5.2 Configuration
 
@@ -335,6 +382,11 @@ keys are errors.
 ("base_url is the server root; /v1 is added"), a file that is not UTF-8. `localhost` is the only host name
 accepted; IPv4-mapped loopback (`::ffff:127.0.0.1`) counts as loopback. `liteaicli doctor` warns when no daily
 cap is set.
+
+**As built in A1–A3.** The configuration also refuses what `connect` could not announce in `hello` (§4.2),
+with the numbers taken from the codec: more than 16 upstreams, more than 64 models in one upstream, a model
+name that is not 1–128 characters without control characters, a `max_concurrency` over 1024. So `load`,
+`doctor`, `serve` and `connect` all refuse such a file (exit 2), also for the local entrance.
 
 ### 5.3 The `http` upstream
 
@@ -608,6 +660,14 @@ request unless both hold:
 
 The host's reverse proxy should also not route `/aicli/a/` at all; the checks in the hub are the second lock.
 
+*As built (A2)*: `facade_peers` takes IP address literals only (no networks, no names; one string instead of a
+list is refused). The facade also refuses a request with an `Origin` header (403): a browser page is not the
+host's code. A hub on a Unix socket sees no peer address and so refuses every facade call. The hub's logging
+promise (no token, key, prompt or reply, also at DEBUG) rests on a filter on the `uvicorn.error` logger that
+drops every DEBUG record `websockets` writes there; it is process-wide (it also covers the host's own WebSocket
+routes) and holds under uvicorn only, the server `hub serve` uses: a host on another ASGI server keeps that
+server's websockets DEBUG logging off itself.
+
 The hub cannot enforce TLS on the connect endpoint, because the proxy in front of it ends TLS and the hub
 sees plain traffic either way. TLS off loopback is enforced where it can be: by the connector, which refuses
 to dial anything else (§4.1, §5.2). The README tells the host's operator to publish `/aicli/connect` over HTTPS
@@ -621,8 +681,9 @@ only.
   upstream, in the OpenAI list shape); it does not reach the connector and counts against no cap. With no
   live connector it is 503 like any other call.
 
-- The upstream is chosen by the `X-LiteAICLI-Upstream` request header, or the connector's only upstream when
-  it has exactly one; ambiguous or unknown → 400.
+- The upstream is chosen by the `X-LiteAICLI-Upstream` request header (it must be in `hello`), or else by
+  model: the one upstream in `hello` whose models list the requested model; none → 400
+  `liteaicli_model_not_allowed`, an unknown header name → 400.
 - The request is checked before it is sent: a `model` the upstream did not list → 400
   `liteaicli_model_not_allowed`; a body with `tools` to an upstream without the `tools` feature, a
   `response_format` of type `json_schema` or `json_object` without `structured`, `stream: true` without `stream` → 400
@@ -645,6 +706,23 @@ only.
 | The connector's token was revoked since it connected (§6.4) | 503, and the socket is closed with 4401 | `liteaicli_connector_offline` |
 | No head within `head_timeout_s` (default 300) | 504, and a `cancel` | `liteaicli_timeout` |
 
+*As built (A2)*:
+
+- **Admission**: before a request is sent, it takes one of its upstream's `max_concurrency` places (from
+  `hello`) on that connection; none free → 429 `liteaicli_busy`, `Retry-After: 1`. It is a refusal, not a
+  queue (§6.7).
+- Every answer before a head comes from the hub's own table per code (§4.3), never from the frame.
+- A `head` with a status below 200, or 204 / 304 followed by data, is `protocol` (502 before the reply begins).
+- `GET …/v1/models` re-checks the connection's token, like a forwarded request.
+- The body is read (up to 8 MiB) before admission, since the upstream is chosen from its `model`; only the
+  authenticated loopback host reaches that point, so the memory bound is about concurrent host connections ×
+  8 MiB.
+- A host that stops reading after the reply's end holds that request's task until it disconnects: the hub
+  sets no write timeout on the host's connection.
+- `head_timeout_s` (300 s) bounds the wait for the head. A non-streamed reply's head comes only when the
+  upstream has finished, so with an upstream `timeout_s` larger than `head_timeout_s` a long non-streamed call
+  is 504 at the hub first; a host with such upstreams raises `head_timeout_s` or streams.
+
 ### 6.4 Pairing tokens
 
 - `liteaicli hub token create --account <name>` prints a token once (`lac_` + 32 random bytes, base64url) and
@@ -659,6 +737,17 @@ only.
 - `TokenStore` is a small protocol (`lookup(hash)`, `add`, `revoke`, `touch`, `list`). v1 ships
   `FileTokenStore` (one JSON file, mode 600, written atomically) and `InMemoryTokenStore` for tests.
   `PgTokenStore` comes with A6.
+- *As built (A2)*: the protocol is `lookup(token)` (it hashes the token itself and compares in constant time),
+  `add(account, label)`, `revoke(token_id)`, `touch(token_id)`, `check_and_touch(token, entry)` (the
+  re-check before a request or on a ping tick, which also records last seen) and `entries()`. An entry's id is
+  the first 8 hex digits of the hash. `FileTokenStore` writes under an exclusive `flock` on a sibling lock
+  file, then a temporary file renamed into place, and re-reads the file when any part of its `lstat`
+  signature changed (device, inode, size, mode, owner, mtime, ctime), so even an edit that restores the mtime
+  is seen. It refuses, on every call until fixed, a file it cannot trust: a symlink, another owner, any group
+  or other mode bit, a non-regular file (a FIFO is refused at once, without blocking under the lock), bad JSON
+  or a wrong shape; the hub then refuses every token rather than answer from a stale copy. Lookups run off the
+  event loop, under a thread lock. Without a path, `liteaicli hub token` and `hub serve` use
+  `<state dir>/hub-tokens.json`.
 - A second connection for an account replaces the first: the old socket is closed with code 4001 and its
   requests in flight fail as `connector_lost`. A crashed laptop would otherwise block its own reconnection
   until the ping timeout. The replaced connector stops (§4.5, §5.1), so two holders of a token cannot flap,
@@ -713,7 +802,7 @@ Threats considered, and what answers each:
 | The host makes the connector reach other things on the user's computer or network | Fixed method + path allowlist, loopback-only upstream checked against the connected address, no redirects, no header taken from the hub for authentication (§5.3) |
 | The host names a model on the user's upstream that bills money (an API-key profile) | The connector serves only the models the user listed, read from the body; no header selects a model or profile (§5.3) |
 | A stolen pairing token | The thief can *serve* that account's requests: read the prompts sent to it and **forge the replies, including tool calls the host will then run**. They cannot make requests or use the user's subscription. Tokens are stored hashed, shown once and revocable, and a revoke cuts a live connection (§6.4). When the thief connects, the owner's connector stops with "another connector took over" (§5.1), which is how the owner finds out. A host must treat a reply from a connector like any model output: untrusted |
-| Someone outside calls the facade, with a leaked facade key | Refused: the request came through a proxy (forwarding headers) or from a non-loopback peer (§6.2) |
+| Someone outside calls the facade, with a leaked facade key | Refused: the request came through a proxy (forwarding headers) or from a non-loopback peer (§6.2). *As built*: a proxy that adds no forwarding header (nginx's default `proxy_pass` adds none) makes an outside request look like the host's own, and then the key is the remaining lock; the README's "do not route `/aicli/a/` through the proxy" is the defence |
 | One account's request reaches another account's connector | The account comes only from the path; the connection registry is keyed by the account the token belongs to; a test sends the same request id on two accounts |
 | A web page in the user's browser calls the local endpoint | Refused: any request with an `Origin` header, and any whose `Host` is not a loopback name (§5.6) |
 | Another program on the user's computer calls the local endpoint | The local token, when set; `serve` warns when it is not (§5.6). A program running as the user could also run the CLI directly, so this is no new power |
@@ -1060,6 +1149,106 @@ were handled.)
   user-level MCP server (it lives in `~/.claude.json`, next to the sign-in state, which was not touched).
   Seen: an "Event loop is closed" message from an SDK subprocess transport collected after the test loop ended
   (no `claude` process was left).
+
+- **A0–A3 (2026-11-30)**: v0.2.0, the connector and the hub, from the plan
+  `docs/superpowers/plans/2026-11-30-a-tunnel.md` (branch `a-tunnel`). Seven coding tasks, each built by one
+  subagent and reviewed by another (most reviews probed adversarially and drove a fix round), then
+  `/simplify`, a Codex adversarial review (approve, no findings), a whole-branch review and one fix wave. All
+  tests on fakes and loopback; ruff, ruff format, mypy strict and `pytest -W error` clean; the smoke script
+  passes on the installed wheel.
+
+  **Built, per task**: (1, A0) `protocol/{frames,codec,strict_json}.py`: the frames, strict JSON, every field a
+  peer sends validated at decode, limits, close codes, `split_chunk`. (2, A1a) `connector/session.py`: request
+  frames served through the upstream layer, the fixed allowlist, L1 errors mapped to codes with status and
+  type, cancel, an in-flight cap with back-pressure into the reader, every close bounded by a grace.
+  (3, A1b) `connector/client.py` and `liteaicli connect`: dial (no proxy, no redirect), hello / welcome,
+  keepalive, guarded sends, backoff, the stop codes, signals. (4, A2a) `hub/tokens.py` and
+  `liteaicli hub token`. (5, A2b) `hub/{registry,connect}.py`: the connect endpoint, one live connection per
+  account, the token re-check, bounded per-request buffers, the send deadline, the log filter. (6, A2c)
+  `hub/{facade,app}.py` and `liteaicli hub serve`. (7, A3) `tests/e2e/test_tunnel.py`, the smoke script's hub
+  and connector run, the README guides, v0.2.0. Close-out: `common.py` (stdlib-only helpers shared by the
+  layers), public wire helpers in `protocol`; the fix wave below.
+
+  **Acceptance → test** (files under `tests/unit/` unless named):
+  - A0: every frame round-trips, the property test, each limit one byte over, `protocol` imports nothing
+    third-party → `test_protocol.py` (`test_round_trip`, `test_property_round_trip`,
+    `test_frame_limit_one_byte_over`, `test_body_limit_one_byte_over`, `test_chunk_limit_one_byte_over`,
+    `test_hello_limits`), `test_layers.py`
+    (`test_the_protocol_package_loads_nothing_third_party_or_from_the_package`).
+  - A1: a cancelled request closes the upstream call → `test_connector_session.py`
+    (`test_cancel_mid_stream_closes_the_reply_frees_the_slot_and_logs_once`); `upstream_lost` →
+    `test_an_error_after_the_head_cuts_the_reply_and_closes_it`; backoff →
+    `test_connector_client.py` (`test_failed_dials_back_off_from_1_s_doubling_to_60_s_with_seeded_jitter`,
+    `test_backoff_restarts_at_1_s_after_a_link_that_stayed_up_60_s`); 4401 / 4426 / 4001 stop, anything else
+    reconnects → `test_a_stop_code_ends_the_connector_with_its_message_and_exit_code`,
+    `test_a_real_hub_that_selects_no_subprotocol_and_closes_4426_stops_the_connector`,
+    `test_any_other_close_reconnects`; caps through the connector →
+    `tests/e2e/test_tunnel.py` (`test_the_connector_caps_surface_as_429_over_limit`).
+  - A2: every row of §6.3 → `test_hub_facade.py` (the `test_row_*` tests); replace-on-second-connection →
+    `test_hub_connect.py` (`test_a_second_connection_replaces_the_first_with_4001_and_fails_its_requests`); a
+    revoke from another store within one ping tick →
+    `test_a_revoke_from_another_store_closes_4401_within_one_ping_tick`; the facade guards →
+    `test_hub_facade.py` (`test_a_missing_or_wrong_facade_key_is_401_and_reads_no_body`,
+    `test_a_peer_that_is_not_loopback_is_403`, `test_each_forwarding_header_is_403_and_reaches_no_connector`);
+    the slow reader →
+    `test_a_slow_consumer_is_cut_alone_while_another_request_completes_and_pings_go_on`; two accounts →
+    `test_two_accounts_with_the_same_request_ids_never_cross_and_stray_ids_are_dropped`,
+    `test_two_accounts_reach_only_their_own_connector`; the end-to-end test with the `openai` SDK →
+    `tests/e2e/test_tunnel.py` (plain, streamed, tool call, host disconnect, caps, replace; the disconnect
+    and replace tests also assert the hub side lets go, `conn.in_flight == 0`); no secret in the hub's log at
+    DEBUG and trace under each uvicorn WebSocket implementation →
+    `test_no_hub_log_record_at_debug_carries_the_token_or_frame_text`.
+  - A3: the wheel in a fresh environment and the smoke script's connector ↔ hub run → `scripts/smoke.py` in
+    CI. **Open**: the owner's live run through hub and connector is not yet recorded in the KB.
+
+  **Rulings during the stage** (deviations from the text above, now written into §4–§6): the `error` frame's
+  `status` and `type` and the added codes, the hub answering from its own table (§4.3); `hello` from the
+  layer's upstreams, no reachability check at connect time (§4.1); a request frame names the upstream only
+  when the host sent `X-LiteAICLI-Upstream`; `/v1/models` answered from `hello`; no proxy support, a stable
+  link before the backoff resets, timers clamped to 60 s, a second signal exits at once, `ws://` only to a
+  literal loopback address (§5.1); the hub silences websockets' DEBUG output (§6.2); an `Origin` on the
+  connect endpoint is 4401 and on the facade 403; token lookups off the event loop under a thread lock;
+  every hub send has a deadline covering the write only; the facade key is at least 32 characters; `hub
+  serve` binds a loopback literal with proxy headers off; admission against `max_concurrency` (§6.3);
+  existing directories are not tightened to 700 (only those the token store creates).
+
+  **Review findings fixed** (each with a test that failed first): (Task 1) fields a peer sends that were not
+  validated (headers, status, type, path, method, ids). (Task 2) unbounded tasks with a slow send (+900 MiB on
+  300 × 1 MiB) → an in-flight cap with back-pressure; `aclose` missed tasks being stopped and the session served
+  after it; a hung reply close made `aclose` unbounded → the layer shields its inner close and every shielded
+  close is bounded by a 10 s grace. (Task 3) environment and system proxies used for `wss` → `proxy=None`; the
+  backoff reset after any welcome (a redial every second) → only after 60 s up. (Task 4) a FIFO at the token
+  path hung the store under its lock → refused without blocking; the path named in CLI errors. (Task 6) the
+  pre-head status and type taken from the frame → the hub's own table; no admission before shipping (30 ×
+  8 MiB ≈ 1 GB) → admission, a deadline on the write only; a 1xx head or 204 / 304 with data → `protocol`;
+  `models` re-checks the token. (`/simplify`) the facade's upstream-name pattern drifted from the codec's →
+  aligned. (Final review and fix wave) 4426 never stopped a real connector (it closed 4400 before reading the
+  hub's close) → the hub's close frame is read after its own (§4.1); `liteaicli status` said "connector: not
+  built yet" → `connector.json` (§5.1); a configuration over `hello`'s limits crashed `connect` after dialing →
+  refused by the configuration with the codec's numbers, and the hello encoded once before dialing; the
+  "at most 64 labels" message for one over-long name; request paths with `%`, `;` or a non-normal form →
+  refused by the codec (§4.2); the e2e disconnect and replace tests assert the hub side; the log test
+  parametrised over `auto`, `websockets` and `websockets-sansio` at trace; a layer test that `drivers` imports
+  nothing else from the package; a racy assertion in
+  `tests/contract/test_serve_openai_sdk.py::test_a_streamed_completion_iterated_to_the_end` (the slot is freed
+  just after the client reads the end) now waits, bounded; docstrings that said the token is kept only in a
+  closure (the ASGI scope holds the header too) and that the facade answers with a frame's status and type.
+
+  **Rejected or left** (one line each): the `hub` extra's exact pins (decided at A4 in host A's plan; a host
+  with other Starlette or uvicorn pins cannot install `[hub]` until loosened); the connector's own statuses
+  for its codes (cosmetic: the hub ignores them); a stray `cancel` for a request whose frame never encoded; the
+  stale close spawned on replace rather than awaited (≤ 5 s gap accepted); the layer's 10 s grace as a module
+  constant (`Session(close_grace_s)` does not bound the mid-stream cancel path); underscore-named forwarding
+  headers not refused (proxies use hyphens); `Welcome.hub` not validated in form; `encode(Unknown)` raises
+  `KeyError`; per-process concurrency; C1 controls and U+2028 / U+2029 still accepted in header values, paths
+  and labels; the `//` and `..` checks skip the query string; one shared hash → id function in `tokens.py`;
+  "stayed up" measured to the moment a drop is detected; the body read before admission (bound as in §6.3).
+  **Left for a later stage** (each changes what an existing test pins, so it gets its own change): `hello`
+  upstream names held to the upstream-name pattern (a protocol validation change, plan mode; today any label
+  without control characters passes and reaches the `X-LiteAICLI-Upstream` header, so no CR or LF can), and
+  the configuration refusing a plain hub that names `localhost` (only `dial_url` refuses it, so `doctor` accepts
+  a hub that `connect` then refuses with exit 2). The 4426 stop is built as "close 4400 at once, then read the
+  hub's close frame": a 4426 that came first or crossed our close stops the connector with exit 4.
 
 ## 15. Open questions
 

@@ -194,7 +194,7 @@ def tokens(tmp_path: Path) -> FileTokenStore:
 
 @contextlib.asynccontextmanager
 async def hub_server(
-    registry: Registry, tokens: FileTokenStore, clock: FakeClock | None = None
+    registry: Registry, tokens: FileTokenStore, clock: FakeClock | None = None, ws: str = "auto"
 ) -> AsyncIterator[int]:
     kwargs: dict[str, Any] = {"ping_s": PING_S}
     if clock is not None:
@@ -212,6 +212,7 @@ async def hub_server(
             log_level=None,
             proxy_headers=False,
             timeout_graceful_shutdown=2,
+            ws=ws,
         )
     )
     task = asyncio.create_task(server.serve(sockets=[sock]))
@@ -846,20 +847,40 @@ async def test_real_connectors_for_two_accounts_are_served_and_a_replace_stops_t
         assert await asyncio.wait_for(tc, 10) == 0
 
 
+@pytest.mark.parametrize(
+    "ws_impl",
+    [
+        "auto",
+        # uvicorn's legacy implementation warns that it is deprecated; it is still selectable
+        pytest.param(
+            "websockets",
+            marks=[
+                pytest.mark.filterwarnings("ignore::DeprecationWarning"),
+                pytest.mark.filterwarnings("ignore::uvicorn.config.UvicornDeprecationWarning"),
+            ],
+        ),
+        "websockets-sansio",
+    ],
+)
 async def test_no_hub_log_record_at_debug_carries_the_token_or_frame_text(
     tmp_path: Path,
     tokens: FileTokenStore,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
+    ws_impl: str,
 ) -> None:
-    for name in ("uvicorn", "uvicorn.error"):
+    from uvicorn.logging import TRACE_LOG_LEVEL
+
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.asgi"):
         monkeypatch.setattr(logging.getLogger(name), "propagate", True)
-    monkeypatch.setattr(logging.getLogger("uvicorn.error"), "level", logging.DEBUG)
-    caplog.set_level(logging.DEBUG)
+    # uvicorn's `trace` level, set as log_level="trace" would, but undone after the test
+    for name in ("uvicorn.error", "uvicorn.asgi"):
+        monkeypatch.setattr(logging.getLogger(name), "level", TRACE_LOG_LEVEL)
+    caplog.set_level(TRACE_LOG_LEVEL)
     registry = Registry()
     env = Env(tmp_path / "a")
     token = tokens.add("alice", "laptop")
-    async with hub_server(registry, tokens) as port:
+    async with hub_server(registry, tokens, ws=ws_impl) as port:
         cfg = replace(config(), hub=f"http://127.0.0.1:{port}/connect")
         stop = asyncio.Event()
         task = asyncio.create_task(
@@ -876,6 +897,7 @@ async def test_no_hub_log_record_at_debug_carries_the_token_or_frame_text(
         assert await asyncio.wait_for(task, 10) == 0
     records = caplog.get_records("call")
     assert any(r.name == "uvicorn.error" for r in records)  # the server logged at all
+    assert any(r.name == "uvicorn.asgi" for r in records)  # and at trace
     texts = [r.getMessage() for r in records]
     for secret in (token, "PROMPT-MARKER-7", "REPLY-MARKER-9"):
         assert [t for t in texts if secret in t] == []

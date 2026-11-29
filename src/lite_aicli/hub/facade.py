@@ -12,8 +12,8 @@ variant of a key the hub or the connector reads, finite numbers only, a string `
 
 Every error the facade makes has the OpenAI shape and a fixed message: nothing from the request
 (path, headers, body) and nothing the connector wrote is echoed, apart from the account once it
-passed its check. An `error` frame is answered with its status and type and the hub's own message
-for its code.
+passed its check. An `error` frame is answered from the hub's own table for its code (status,
+type and message); the frame's own status, type and message are never used.
 
 The upstream is the one `X-LiteAICLI-Upstream` names (it must be in the connector's `hello`), or
 the one upstream whose models list the requested model; the request is then checked against that

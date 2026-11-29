@@ -358,7 +358,7 @@ def test_status_report_shows_today_against_the_caps_and_the_last_five_lines(
         "  t4  a  m  204  40 tokens",
         "  t5  a  m  205  ~50 tokens",
         "  t6  a  m  206  60 tokens",
-        "connector: not built yet",
+        "connector: not running",
     ]
 
 
@@ -374,7 +374,7 @@ def test_status_report_with_nothing_used(tmp_path: Path) -> None:
     assert doctor.status_report(cfg, tmp_path / "none", lambda: at(1)) == [
         "today 2026-11-01: requests 0 of no cap, tokens 0 of 500",
         "last requests: none",
-        "connector: not built yet",
+        "connector: not running",
     ]
 
 

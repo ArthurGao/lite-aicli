@@ -92,7 +92,13 @@ def connect(config: ConfigOption = None) -> None:
         token = client.read_token(cfg, os.environ)
         upstreams = layer.Upstreams(cfg)
         code = asyncio.run(
-            client.run_until_signalled(cfg, token=token, upstreams=upstreams, on_status=_status)
+            client.run_until_signalled(
+                cfg,
+                token=token,
+                upstreams=upstreams,
+                on_status=_status,
+                state_dir=layer.default_state_dir(),
+            )
         )
     raise typer.Exit(code)
 
@@ -129,7 +135,7 @@ def accept_risk() -> None:
 
 @app.command()
 def status(config: ConfigOption = None) -> None:
-    """Today's requests and tokens against the caps, and the last requests."""
+    """Today's requests and tokens against the caps, the last requests, and the connector."""
     with _expected_errors():
         cfg = load(config)
         for line in doctor.status_report(cfg, layer.default_state_dir(), _now):

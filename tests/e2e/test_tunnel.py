@@ -218,7 +218,7 @@ async def test_a_host_disconnect_mid_stream_releases_the_slot_and_logs_one_line(
     tunnel: Tunnel, tmp_path: Path
 ) -> None:
     env = Env(tmp_path)
-    await tunnel.connect("alice", env)
+    _, conn = await tunnel.connect("alice", env)
     feed = Feed(chunk({"role": "assistant", "content": "first"}), headers=SSE, end=False)
     env.a.feeds.append(feed)
     async with tunnel.sdk("alice") as sdk:
@@ -228,6 +228,7 @@ async def test_a_host_disconnect_mid_stream_releases_the_slot_and_logs_one_line(
         assert env.layer._active["a"] == 1
         await stream.close()  # the host goes away mid-stream
         await until(lambda: env.layer._active["a"] == 0 and feed.closed == 1)
+        await until(lambda: conn.in_flight == 0)  # the hub side let go of it too
         await until(lambda: len(read_tail(env.state, 10)) == 1)
         # the slot is free again: the next request is served
         env.a.feeds.append(Feed(completion({"role": "assistant", "content": "again"})))
@@ -269,7 +270,7 @@ async def test_a_replace_during_a_stream_cuts_that_stream_as_connector_lost(
     tunnel: Tunnel, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     first_env, second_env = Env(tmp_path / "one"), Env(tmp_path / "two")
-    first_task, _ = await tunnel.connect("alice", first_env)
+    first_task, first_conn = await tunnel.connect("alice", first_env)
     first_env.a.feeds.append(
         Feed(chunk({"role": "assistant", "content": "part"}), headers=SSE, end=False)
     )
@@ -278,7 +279,7 @@ async def test_a_replace_during_a_stream_cuts_that_stream_as_connector_lost(
             stream = await sdk.chat.completions.create(model="m1", messages=MESSAGES, stream=True)
             first = await stream.__anext__()
             assert first.choices[0].delta.content == "part"
-            await tunnel.connect("alice", second_env)  # replaces the first connector (4001)
+            _, second_conn = await tunnel.connect("alice", second_env)  # replaces the first (4001)
             with pytest.raises(openai.APIConnectionError) as broken:
                 async for _ in stream:
                     pass
@@ -294,3 +295,4 @@ async def test_a_replace_during_a_stream_cuts_that_stream_as_connector_lost(
     assert reply.choices[0].message.content == "new"
     assert len(second_env.a.calls) == 1
     await until(lambda: first_env.layer._active["a"] == 0)
+    await until(lambda: first_conn.in_flight == 0 and second_conn.in_flight == 0)

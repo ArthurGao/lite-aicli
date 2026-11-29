@@ -24,10 +24,11 @@ If a change must contradict the design, update the design in the same change and
 
 ## Current stage
 
-**S0, L0, L1 done 2026-11-29/30; L2 done 2026-11-30: v0.1.0 released** (GitHub Release wheel) for local use —
-the Claude driver, the upstream layer (model list, features, concurrency, daily caps across processes, local
-log), `Local`, `liteaicli serve` / `status` / `doctor` / `accept-risk`; live checks passed on the owner's
-subscription (design §14). Next: A0–A3, the connector and the hub (design §14).
+**S0, L0, L1 done 2026-11-29/30; L2 done 2026-11-30: v0.1.0** for local use (the Claude driver, the upstream
+layer, `Local`, `liteaicli serve` / `status` / `doctor` / `accept-risk`). **A0–A3 done 2026-11-30: v0.2.0** —
+the protocol, the connector (`liteaicli connect`) and the hub (connect endpoint, pairing tokens and
+`liteaicli hub token`, the OpenAI-compatible facade, `liteaicli hub serve`), end to end on fakes and loopback
+(design §14). Next: A4 (host A adopts, in its repository, plan mode first), A5, A6, then D0–D1.
 
 ## Rules
 

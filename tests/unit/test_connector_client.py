@@ -355,6 +355,26 @@ async def test_a_token_that_cannot_go_in_a_header_is_refused_without_echoing_it(
         assert str(caught.value) == "the pairing token must be 1 to 4096 visible ASCII characters"
 
 
+async def test_a_hello_that_cannot_be_encoded_is_a_config_error_before_any_dial(
+    tmp_path: Path,
+) -> None:
+    base = config()
+    # Built around `parse` (which now refuses it), as a library caller could.
+    cfg = replace(base, upstreams=(replace(base.upstreams[0], models=("m" * 129,)),
+                                   *base.upstreams[1:]))  # fmt: skip
+    env = Env(tmp_path, cfg)
+    h = Harness(env, FakeSocket())
+    h.start(replace(cfg, hub=HUB))
+    with pytest.raises(ConfigError) as caught:
+        await h.result()
+    assert caught.value.key == "upstreams"
+    assert str(caught.value) == (
+        "the upstreams cannot be announced to the hub: "
+        "each of models must be 1-128 characters without control characters"
+    )
+    assert h.connect.calls == []
+
+
 async def test_a_hub_that_does_not_select_the_subprotocol_is_closed_4400_and_redialled(
     env: Env,
 ) -> None:
@@ -626,6 +646,39 @@ async def test_a_close_websockets_made_itself_is_reported_as_the_connectors(
     await second.until(lambda fs: len(fs) == 1)
     h.stop.set()
     assert await h.result() == 0
+
+
+async def test_the_connector_records_each_transition_in_connector_json(
+    env: Env, tmp_path: Path
+) -> None:
+    import json
+
+    from lite_aicli.upstreams.connector_state import ConnectorState
+
+    def seen() -> tuple[object, object]:
+        data = json.loads((tmp_path / "s" / "connector.json").read_text())
+        return data["state"], data["account"]
+
+    first, second = FakeSocket(), FakeSocket()
+    h = Harness(env, first, second)
+    record = ConnectorState(tmp_path / "s", HUB)
+    h.task = asyncio.create_task(
+        run_connector(hub_config(), token=TOKEN, upstreams=env.layer, sleep=h.clock.sleep,
+                      connect=h.connect, on_status=h.status.append, clock=h.clock.time,
+                      rng=random.Random(7), stop=h.stop, state=record)
+    )  # fmt: skip
+    await first.until(lambda fs: len(fs) == 1)
+    assert seen() == ("reconnecting", None)
+    await welcomed(first)
+    assert seen() == ("connected", "default")
+    first.hub_close(1011)
+    await spin()
+    assert seen() == ("reconnecting", None)
+    raw = (tmp_path / "s" / "connector.json").read_text()
+    assert TOKEN not in raw
+    h.stop.set()
+    assert await h.result() == 0
+    assert seen() == ("stopped", None)
 
 
 # ---- close codes --------------------------------------------------------------------------------
@@ -1012,6 +1065,109 @@ async def test_a_signal_stops_the_connector_cleanly_with_exit_code_0(
     assert closed == [1001]
     assert env.a.closed and env.b.closed  # the layer was closed before the loop could end
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+
+async def test_a_real_hub_that_selects_no_subprotocol_and_closes_4426_stops_the_connector(
+    env: Env,
+) -> None:
+    async def handler(ws: ServerConnection) -> None:
+        assert ws.subprotocol is None
+        await ws.close(4426, "no common protocol version")
+
+    # The server offers no subprotocol, as the hub does when none of the client's is known.
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        status: list[str] = []
+        code = await asyncio.wait_for(
+            run_connector(
+                hub_config(f"ws://127.0.0.1:{port}/aicli/connect"),
+                token=TOKEN,
+                upstreams=env.layer,
+                on_status=status.append,
+                sleep=FakeClock().sleep,  # a backoff would hang: the run must end on the code
+            ),
+            5.0,
+        )
+    assert code == 4
+    assert status == [
+        f"connecting to ws://127.0.0.1:{port}/aicli/connect",
+        "the hub speaks no protocol version this connector knows: upgrade lite-aicli",
+    ]
+
+
+async def test_a_real_hub_that_selects_no_subprotocol_and_says_nothing_is_closed_4400(
+    env: Env,
+) -> None:
+    closed: list[int | None] = []
+    got: list[object] = []
+
+    async def handler(ws: ServerConnection) -> None:
+        with contextlib.suppress(ConnectionClosed):
+            got.append(await ws.recv())
+        closed.append(ws.close_code)
+
+    stop = asyncio.Event()
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        status: list[str] = []
+
+        def on_status(line: str) -> None:
+            status.append(line)
+            if line.startswith("connection lost"):
+                stop.set()
+
+        code = await asyncio.wait_for(
+            run_connector(
+                hub_config(f"ws://127.0.0.1:{port}/aicli/connect"),
+                token=TOKEN,
+                upstreams=env.layer,
+                on_status=on_status,
+                sleep=FakeClock().sleep,
+                stop=stop,
+            ),
+            5.0,
+        )
+        for _ in range(200):
+            if closed:
+                break
+            await asyncio.sleep(0.01)
+    assert code == 0  # not a stop code: it would reconnect
+    assert got == []  # no hello on a link without the subprotocol
+    assert closed == [4400]
+    assert status[1].startswith(
+        "connection lost (the hub did not select the liteaicli.v1 subprotocol); reconnecting in "
+    )
+
+
+async def test_run_until_signalled_records_the_state_in_the_state_dir(
+    env: Env, tmp_path: Path
+) -> None:
+    import json
+
+    async def handler(ws: ServerConnection) -> None:
+        await ws.recv()
+        await ws.send(encode(Welcome("default", "0.1.0", 20)))
+        await ws.close(4001)
+
+    async with serve(handler, "127.0.0.1", 0, subprotocols=[Subprotocol(SUBPROTOCOL)]) as server:
+        port = server.sockets[0].getsockname()[1]
+        code = await asyncio.wait_for(
+            run_until_signalled(
+                hub_config(f"ws://127.0.0.1:{port}/aicli/connect"),
+                token=TOKEN,
+                upstreams=env.layer,
+                on_status=lambda line: None,
+                state_dir=tmp_path / "s",
+            ),
+            5.0,
+        )
+    assert code == 5
+    data = json.loads((tmp_path / "s" / "connector.json").read_text())
+    assert (data["pid"], data["hub"], data["state"]) == (
+        os.getpid(),
+        f"ws://127.0.0.1:{port}/aicli/connect",
+        "stopped",
+    )
 
 
 # ---- proxies ------------------------------------------------------------------------------------

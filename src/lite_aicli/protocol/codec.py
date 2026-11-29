@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from typing import Any
 
@@ -121,9 +122,11 @@ MAX_HEADERS = 64
 MAX_HEADER_VALUE = 4096
 MAX_HEADER_BYTES = 16 * 1024  # names and values together, counted in characters
 _MAX_MESSAGE = 2048
-_MAX_LABEL = 128
-_MAX_UPSTREAMS = 16
-_MAX_MODELS = 64
+# hello's limits, public so the configuration refuses what `connect` could not announce
+MAX_LABEL = 128
+MAX_UPSTREAMS = 16
+MAX_MODELS = 64
+MAX_CONCURRENCY = 1024
 _MAX_FEATURES = 8
 _NEEDS_ID = frozenset({"request", "head", "chunk", "end", "cancel"})
 
@@ -189,15 +192,16 @@ def _matching(obj: dict[str, Any], key: str, pattern: re.Pattern[str], fid: str 
     return value
 
 
-def _label_ok(value: Any) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= _MAX_LABEL and not _has_control(value)
+def label_ok(value: Any) -> bool:
+    """Whether `value` is a hello label: 1 to `MAX_LABEL` characters, no control character."""
+    return isinstance(value, str) and 0 < len(value) <= MAX_LABEL and not _has_control(value)
 
 
 def _label(obj: dict[str, Any], key: str, fid: str | None) -> str:
     value = obj.get(key)
-    if not _label_ok(value):
+    if not label_ok(value):
         raise ProtocolError(
-            f"{key} must be 1-{_MAX_LABEL} characters without control characters", fid
+            f"{key} must be 1-{MAX_LABEL} characters without control characters", fid
         )
     assert isinstance(value, str)
     return value
@@ -212,8 +216,12 @@ def _int(obj: dict[str, Any], key: str, fid: str | None, low: int, high: int) ->
 
 def _labels(obj: dict[str, Any], key: str, fid: str | None, most: int) -> tuple[str, ...]:
     value = obj.get(key)
-    if not isinstance(value, list) or len(value) > most or not all(_label_ok(v) for v in value):
+    if not isinstance(value, list) or len(value) > most:
         raise ProtocolError(f"{key} must be a list of at most {most} labels", fid)
+    if not all(label_ok(v) for v in value):
+        raise ProtocolError(
+            f"each of {key} must be 1-{MAX_LABEL} characters without control characters", fid
+        )
     return tuple(value)
 
 
@@ -257,8 +265,9 @@ def _path(obj: dict[str, Any], fid: str | None) -> str:
         or _has_control(value)
         or "#" in value
         or "\\" in value
-        or "//" in base
-        or ".." in base.split("/")
+        or "%" in value  # no percent-encoding: what is checked is what an upstream would see
+        or ";" in value  # no path parameters
+        or posixpath.normpath(base) != base  # covers //, . and .. segments and a trailing /
     ):
         raise ProtocolError("path is not an allowed /v1 path", fid)
     return value
@@ -270,9 +279,9 @@ def _info(raw: Any) -> UpstreamInfo:
     return UpstreamInfo(
         _label(raw, "name", None),
         _label(raw, "kind", None),
-        _labels(raw, "models", None, _MAX_MODELS),
+        _labels(raw, "models", None, MAX_MODELS),
         _labels(raw, "features", None, _MAX_FEATURES),
-        _int(raw, "max_concurrency", None, 1, 1024),
+        _int(raw, "max_concurrency", None, 1, MAX_CONCURRENCY),
     )
 
 
@@ -311,8 +320,8 @@ def decode(text: str) -> Frame | Unknown:
         raise ProtocolError("id must match [A-Za-z0-9._-]{1,64}")
     if t == "hello":
         ups = obj.get("upstreams")
-        if not isinstance(ups, list) or len(ups) > _MAX_UPSTREAMS:
-            raise ProtocolError(f"upstreams must be a list of at most {_MAX_UPSTREAMS}")
+        if not isinstance(ups, list) or len(ups) > MAX_UPSTREAMS:
+            raise ProtocolError(f"upstreams must be a list of at most {MAX_UPSTREAMS}")
         return Hello(_matching(obj, "connector", _CONNECTOR, None), tuple(_info(u) for u in ups))
     if t == "welcome":
         return Welcome(

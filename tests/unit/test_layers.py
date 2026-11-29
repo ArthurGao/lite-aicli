@@ -257,3 +257,14 @@ def test_the_hub_exports_exactly_its_lazily_loaded_names() -> None:
     import lite_aicli.hub as hub
 
     assert hub.__all__ == sorted(hub._WHERE)
+
+
+def test_the_drivers_import_nothing_else_from_the_package() -> None:
+    code = (
+        "import lite_aicli.drivers, lite_aicli.drivers.base, lite_aicli.drivers.wire, "
+        "lite_aicli.drivers.claude, lite_aicli.drivers.claude.driver, "
+        "lite_aicli.drivers.claude.prompt, lite_aicli.drivers.claude.runner, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith('lite_aicli') and "
+        "m != 'lite_aicli' and not m.startswith('lite_aicli.drivers')))"
+    )
+    assert _run(code) == "[]"

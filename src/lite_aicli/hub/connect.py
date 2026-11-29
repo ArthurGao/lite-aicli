@@ -5,8 +5,10 @@ pairing token the store knows (else accepted and closed 4401) and a `hello` with
 `hello_timeout_s` (else 4400). The account is the token's, never the connector's word. Then it
 gets `welcome` and replaces any older connection of that account in the registry.
 
-The token is read from the one `Authorization: Bearer` header and kept only in the closure that
-re-checks it; it is never logged and no close reason carries anything from the request. When
+The token is read from the one `Authorization: Bearer` header and kept in the closure that
+re-checks it; the raw header also stays in the connection's ASGI scope for the connection's life
+(the server owns the scope). It is never logged and no close reason carries anything from the
+request. When
 uvicorn runs the hub, its WebSocket implementation hands `websockets` the `uvicorn.error` logger,
 which at DEBUG prints every handshake header (the token) and every frame (prompts and replies):
 those DEBUG records are dropped by a filter on that logger.

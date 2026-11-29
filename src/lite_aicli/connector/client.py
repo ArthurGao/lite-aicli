@@ -46,6 +46,7 @@ from lite_aicli.protocol import (
 )
 from lite_aicli.upstreams.base import CLOSE_GRACE_S
 from lite_aicli.upstreams.config import Config, ip_is_loopback, loopback_host, url_parts
+from lite_aicli.upstreams.connector_state import ConnectorState
 from lite_aicli.upstreams.errors import ConfigError
 
 if TYPE_CHECKING:
@@ -179,6 +180,20 @@ def _check_token(token: str) -> None:
         )
 
 
+async def _no_send(frame: Frame) -> None:
+    pass
+
+
+def _check_hello(upstreams: Upstreams) -> None:
+    """Encode the hello once before any dial: what the hub would refuse is the user's to fix."""
+    try:
+        encode(Session(upstreams, _no_send).hello())
+    except ProtocolError as exc:
+        raise ConfigError(
+            f"the upstreams cannot be announced to the hub: {exc}", key="upstreams"
+        ) from None
+
+
 def _backoff(attempt: int, rng: random.Random) -> float:
     base = min(BACKOFF_MAX_S, BACKOFF_FIRST_S * 2.0**attempt)
     return base * (1 + rng.uniform(-JITTER, JITTER))
@@ -218,8 +233,10 @@ class _Link:
         sleep: Sleep,
         clock: Callable[[], float],
         on_status: Callable[[str], None],
+        on_welcome: Callable[[str], None],
     ) -> None:
         self._ws = ws
+        self._on_welcome = on_welcome
         self._sleep = sleep
         self._clock = clock
         self._on_status = on_status
@@ -290,7 +307,7 @@ class _Link:
     async def run(self, stop: asyncio.Event) -> None:
         """Serve until the link goes down or `stop` is set; then `shutdown` must run."""
         if self._ws.subprotocol != SUBPROTOCOL:
-            self._kill(CLOSE_PROTOCOL, f"the hub did not select the {SUBPROTOCOL} subprotocol")
+            await self._unselected()
             return
         talk = asyncio.create_task(self._talk())
         down = asyncio.create_task(self._down.wait())
@@ -303,6 +320,23 @@ class _Link:
         if failure is not None:  # a bug: the caller's shutdown runs, then it surfaces
             self._kill(CLOSE_INTERNAL, "the connector failed")
             raise failure
+
+    async def _unselected(self) -> None:
+        """A hub that knows none of our versions accepts without a subprotocol and closes 4426 at
+        once (design §4.1). Close 4400, then read the close frame the hub sent: a 4426 that
+        crossed ours (or came first) reaches the caller as the hub's code; an echo of our 4400,
+        or none within the close timeout, leaves a protocol failure that reconnects."""
+        self._kill(CLOSE_PROTOCOL, f"the hub did not select the {SUBPROTOCOL} subprotocol")
+        assert self._closer is not None
+        # Real time, as in `shutdown`: websockets bounds the close by its own close_timeout.
+        try:
+            await asyncio.wait_for(asyncio.shield(self._closer), CLOSE_TIMEOUT_S + 1)
+            await asyncio.wait_for(self._ws.recv(), CLOSE_TIMEOUT_S)
+        except ConnectionClosed as exc:
+            if exc.rcvd is not None and exc.rcvd.code != CLOSE_PROTOCOL:
+                self.hub_code = exc.rcvd.code
+        except TimeoutError:
+            pass
 
     async def _talk(self) -> None:
         try:
@@ -337,6 +371,7 @@ class _Link:
         self._ws.ping_interval = self._ping_s
         self._ws.ping_timeout = 2 * self._ping_s
         self._on_status(f"connected to the hub as account {frame.account}")
+        self._on_welcome(frame.account)
         return True
 
     async def _read(self) -> None:
@@ -413,11 +448,14 @@ async def run_connector(
     clock: Callable[[], float] = time.monotonic,
     rng: random.Random | None = None,
     stop: asyncio.Event | None = None,
+    state: ConnectorState | None = None,
 ) -> int:
     """Dial the hub and serve it until `stop` is set (0) or the hub closes with a stop code
-    (3 token refused, 4 version, 5 replaced). Any other drop reconnects with backoff."""
+    (3 token refused, 4 version, 5 replaced). Any other drop reconnects with backoff. `state`,
+    when given, records each transition for `liteaicli status`."""
     url = dial_url(config.hub)
     _check_token(token)
+    _check_hello(upstreams)
     rng = rng if rng is not None else random.Random()
     stop = stop if stop is not None else asyncio.Event()
     options: dict[str, Any] = {
@@ -434,6 +472,32 @@ async def run_connector(
         "proxy": None,
     }
     del token
+    record = state.set if state is not None else _no_record
+    record("reconnecting")
+    try:
+        return await _serve(
+            url, options, upstreams, on_status, sleep, connect, clock, rng, stop, record
+        )
+    finally:
+        record("stopped")
+
+
+def _no_record(state: str, account: str | None = None) -> None:
+    pass
+
+
+async def _serve(
+    url: str,
+    options: dict[str, Any],
+    upstreams: Upstreams,
+    on_status: Callable[[str], None],
+    sleep: Sleep,
+    connect: Connect,
+    clock: Callable[[], float],
+    rng: random.Random,
+    stop: asyncio.Event,
+    record: Callable[..., None],
+) -> int:
     attempt = 0
     while not stop.is_set():
         on_status(f"connecting to {url}")
@@ -446,11 +510,19 @@ async def run_connector(
             attempt += 1
             on_status(f"could not connect ({_why_not_connected(exc)}); retrying in {delay:.1f} s")
         else:
-            link = _Link(ws, upstreams=upstreams, sleep=sleep, clock=clock, on_status=on_status)
+            link = _Link(
+                ws,
+                upstreams=upstreams,
+                sleep=sleep,
+                clock=clock,
+                on_status=on_status,
+                on_welcome=lambda account: record("connected", account),
+            )
             try:
                 await link.run(stop)
             finally:
                 await link.shutdown()
+                record("reconnecting")
             if stop.is_set():
                 break
             if link.hub_code in _STOPS:
@@ -497,9 +569,12 @@ async def run_until_signalled(
     upstreams: Upstreams,
     on_status: Callable[[str], None],
     force_exit: Callable[[int], None] = _exit_now,
+    state_dir: Path | None = None,
 ) -> int:
     """`run_connector` until SIGINT or SIGTERM, which stop it cleanly (exit code 0). A second
-    signal during the shutdown exits the process at once with 128 + its number."""
+    signal during the shutdown exits the process at once with 128 + its number. With
+    `state_dir`, each transition is recorded in its `connector.json`."""
+    state = ConnectorState(state_dir, dial_url(config.hub)) if state_dir is not None else None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     signals = (signal.SIGINT, signal.SIGTERM)
@@ -516,7 +591,7 @@ async def run_until_signalled(
         loop.add_signal_handler(sig, on_signal, sig)
     try:
         return await run_connector(
-            config, token=token, upstreams=upstreams, on_status=on_status, stop=stop
+            config, token=token, upstreams=upstreams, on_status=on_status, stop=stop, state=state
         )
     finally:
         for sig in signals:

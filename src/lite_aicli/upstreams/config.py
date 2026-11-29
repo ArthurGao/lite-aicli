@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import SplitResult, urlsplit
 
+from lite_aicli.protocol import MAX_CONCURRENCY, MAX_LABEL, MAX_MODELS, MAX_UPSTREAMS, label_ok
 from lite_aicli.upstreams.errors import ConfigError
 
 FEATURES = frozenset({"tools", "structured", "stream"})
@@ -163,6 +164,13 @@ def _models(body: Mapping[str, Any], key: str) -> tuple[str, ...]:
     models = tuple(_str(m, key) for m in raw)
     if len(set(models)) != len(models):
         raise _fail(key, "lists a model twice")
+    # hello's limits (design §4.2): `connect` must be able to announce every upstream
+    if len(models) > MAX_MODELS:
+        raise _fail(key, f"lists {len(models)} models; at most {MAX_MODELS} are allowed")
+    if not all(label_ok(m) for m in models):
+        raise _fail(
+            key, f"has a model name that is not 1-{MAX_LABEL} characters without control characters"
+        )
     return models
 
 
@@ -178,6 +186,8 @@ def _upstream(name: str, body: Any) -> CliUpstreamConfig | HttpUpstreamConfig:
     _unknown(body, _CLI_KEYS if kind == "cli" else _HTTP_KEYS, f"{prefix}.")
     models = _models(body, f"{prefix}.models")
     concurrency = _int_at_least(body.get("max_concurrency", 2), 1, f"{prefix}.max_concurrency")
+    if concurrency > MAX_CONCURRENCY:
+        raise _fail(f"{prefix}.max_concurrency", f"must be an integer in 1..{MAX_CONCURRENCY}")
     timeout = _timeout(body.get("timeout_s", 300.0), f"{prefix}.timeout_s")
     if kind == "cli":
         if body.get("driver") != "claude":
@@ -243,6 +253,8 @@ def parse(data: Mapping[str, Any], *, path: Path | None = None) -> Config:
     raw = data.get("upstreams")
     if not isinstance(raw, Mapping) or not raw:
         raise _fail("upstreams", "needs at least one upstream")
+    if len(raw) > MAX_UPSTREAMS:
+        raise _fail("upstreams", f"lists {len(raw)} upstreams; at most {MAX_UPSTREAMS} are allowed")
     upstreams = tuple(_upstream(str(name), body) for name, body in raw.items())
     owner: dict[str, str] = {}
     for up in upstreams:

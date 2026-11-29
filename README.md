@@ -172,6 +172,9 @@ subscription, within your configuration's models and daily caps. It opens no por
   only reaches the internet through a proxy is not supported yet.
 - Running it at login is not automated: start it yourself, or write your own launchd agent or systemd user
   unit that runs `liteaicli connect`.
+- `liteaicli status` shows the connector too: `connector: connected to <hub> as <account> since <time>`,
+  `reconnecting to <hub> since <time>`, or `not running` (it reads `connector.json` in the state directory,
+  which `connect` rewrites on each change; it never holds the token).
 - Requests from the app count against the same daily caps and appear in `liteaicli status` and the local log
   like local ones. Stopping the connector ends the pairing until you start it again; revoking the token on the
   hub ends it for good.
@@ -209,7 +212,9 @@ Install `lite-aicli[hub] @ https://github.com/ArthurGao/lite-aicli/releases/down
    ```
 
    Or run it alone on loopback, next to the app: `liteaicli hub serve --tokens /srv/app/hub-tokens.json`
-   (`127.0.0.1:8760`; `--host ::1`, `--port`). It reads `LITEAICLI_FACADE_KEY` and stops on SIGTERM.
+   (`127.0.0.1:8760`; `--host ::1`, `--port`). It reads `LITEAICLI_FACADE_KEY` and stops on SIGTERM: after
+   its graceful shutdown it ends by that signal itself (uvicorn re-raises it), so a supervisor sees exit status
+   143 (killed by SIGTERM). Under systemd add `SuccessExitStatus=143` if the unit counts that as a failure.
 
 4. Publish `/aicli/connect` to the internet over HTTPS only (the reverse proxy ends TLS; the hub cannot see
    it). Do not route `/aicli/a/` through the proxy at all.
@@ -234,12 +239,20 @@ What the host should know:
   address and so refuses every facade call: serve the facade on loopback TCP.
 - No connector online is 503 `liteaicli_connector_offline`; decide what that means for each kind of work
   (tell an interactive user; pause a background job instead of burning its retries).
+- A request body may be up to 8 MiB, but it travels inside one frame of at most 9 MiB as a JSON string: a
+  body whose JSON escaping (quotes, backslashes, control characters, `\u` escapes) pushes the frame over that
+  is refused 413 below 8 MiB.
+- `Hub(head_timeout_s=300)` bounds the wait for a reply to begin. A non-streamed reply begins only when the
+  upstream has finished, so when the user's upstream `timeout_s` is larger, a long non-streamed call is 504
+  `liteaicli_timeout` at the hub first: raise `head_timeout_s`, or stream.
 - Beyond the connector's `max_concurrency` for an upstream the facade answers 429 `liteaicli_busy` with
   `Retry-After: 1`; there is no queue. The user's daily caps answer 429 `liteaicli_over_limit`.
 - A reply that breaks off after it started (the connector went away or was replaced, an error mid-stream) is
   cut: the HTTP connection closes without the final chunk, so the client sees an error, never a reply that
   looks complete.
 - The hub never logs a token, the facade key, a prompt or a reply, also at DEBUG, when it runs under uvicorn
-  (as `liteaicli hub serve` does). A host on another ASGI server must keep that server's websockets DEBUG
-  logging off itself.
+  (as `liteaicli hub serve` does). That holds through a log filter on the `uvicorn.error` logger, which is
+  process-wide: it drops every DEBUG record `websockets` writes there, the host's own WebSocket routes'
+  included. It holds under uvicorn only; a host on another ASGI server must keep that server's websockets
+  DEBUG logging off itself.
 - Connections live in one process's memory: with several replicas, route `/aicli/` to one of them.

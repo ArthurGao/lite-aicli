@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from lite_aicli.upstreams import layer, notice
+from lite_aicli.upstreams import connector_state, layer, notice
 from lite_aicli.upstreams.config import (
     CliUpstreamConfig,
     Config,
@@ -230,7 +230,8 @@ def _cap(value: int | None) -> str:
 
 
 def status_report(config: Config, state_dir: Path, clock: Callable[[], datetime]) -> list[str]:
-    """Today's requests and tokens against the caps, and the last five log lines."""
+    """Today's requests and tokens against the caps, the last five log lines, and the
+    connector's state."""
     day = UsageStore(state_dir, clock).today()
     lines = [
         f"today {day.date}: requests {day.requests} of {_cap(config.limits.daily_requests)}, "
@@ -248,5 +249,5 @@ def status_report(config: Config, state_dir: Path, clock: Callable[[], datetime]
             fields = (e.time, e.upstream, e.model, e.status)
             shown = "  ".join(_safe(f) for f in fields)
             lines.append(f"  {shown}  {tokens} tokens")
-    lines.append("connector: not built yet")
+    lines.append(connector_state.status_line(state_dir))
     return lines

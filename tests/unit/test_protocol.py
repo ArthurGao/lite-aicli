@@ -838,3 +838,58 @@ def test_property_decode_of_a_text_field_gives_the_same_verdict_as_before(text: 
             assert refused
         else:
             assert not refused
+
+
+# ---- final-wave rules: request paths, label messages, public hello limits -----------------------
+
+
+def _entry(**o: Any) -> dict[str, Any]:
+    return {"name": "a", "kind": "k", "models": [], "features": [], "max_concurrency": 1, **o}
+
+
+def test_a_label_list_says_which_limit_was_broken() -> None:
+    with pytest.raises(ProtocolError) as too_many:
+        decode(hello(upstreams=[_entry(models=["m"] * 65)]))
+    assert str(too_many.value) == "models must be a list of at most 64 labels"
+    with pytest.raises(ProtocolError) as too_long:
+        decode(hello(upstreams=[_entry(models=["m" * 129])]))
+    assert str(too_long.value) == (
+        "each of models must be 1-128 characters without control characters"
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/%2e%2e/x",
+        "/v1/x%2fy",
+        "/v1/chat/completions%00",
+        "/v1/x;y",
+        "/v1/chat/completions;a=b",
+        "/v1/x?a=%20",
+        "/v1/x?a;b",
+        "/v1/./x",
+        "/v1/x/.",
+        "/v1/x/",
+        "/v1/",
+    ],
+)
+def test_a_request_path_with_percent_semicolon_or_an_unnormal_form_is_refused(path: str) -> None:
+    with pytest.raises(ProtocolError) as caught:
+        decode(req(path=path))
+    assert str(caught.value) == "path is not an allowed /v1 path"
+    with pytest.raises(ProtocolError):
+        encode(Request("r1", None, "POST", path, (), ""))
+
+
+def test_the_hello_limits_are_public_for_the_config_to_share() -> None:
+    from lite_aicli import protocol
+
+    assert (
+        protocol.MAX_UPSTREAMS,
+        protocol.MAX_MODELS,
+        protocol.MAX_LABEL,
+        protocol.MAX_CONCURRENCY,
+    ) == (16, 64, 128, 1024)
+    assert protocol.label_ok("m" * 128) and not protocol.label_ok("m" * 129)
+    assert not protocol.label_ok("a\x7f") and not protocol.label_ok("")

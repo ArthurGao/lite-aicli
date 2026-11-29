@@ -462,3 +462,65 @@ def test_base_url_with_a_root_or_a_prefix_path_is_fine(url: str) -> None:
     ups = parse(with_upstream("o", kind="http", base_url=url, models=["a"])).upstreams
     [up] = [u for u in ups if u.name == "o"]
     assert isinstance(up, HttpUpstreamConfig) and up.base_url == url
+
+
+# ---- what `connect` must be able to announce in hello (final wave) ------------------------------
+
+
+def _message(data: dict[str, Any]) -> str:
+    with pytest.raises(ConfigError) as ei:
+        parse(data)
+    return str(ei.value)
+
+
+def _http(**body: Any) -> dict[str, Any]:
+    return {"kind": "http", "base_url": "http://127.0.0.1:1", "models": ["m"], **body}
+
+
+def test_more_upstreams_than_hello_carries_are_refused() -> None:
+    from lite_aicli.protocol import MAX_UPSTREAMS
+
+    ups = {f"u{i}": _http(models=[f"m{i}"]) for i in range(MAX_UPSTREAMS)}
+    assert len(parse({"upstreams": ups}).upstreams) == 16
+    ups["u16"] = _http(models=["m16"])
+    assert _message({"upstreams": ups}) == "upstreams lists 17 upstreams; at most 16 are allowed"
+
+
+def test_more_models_than_hello_carries_are_refused() -> None:
+    models = [f"m{i}" for i in range(65)]
+    assert len(parse({"upstreams": {"a": _http(models=models[:64])}}).upstreams[0].models) == 64
+    assert _message({"upstreams": {"a": _http(models=models)}}) == (
+        "upstreams.a.models lists 65 models; at most 64 are allowed"
+    )
+
+
+@pytest.mark.parametrize("model", ["m" * 129, "a\x1b[31m", "a\nb", "a\x7f"])
+def test_a_model_name_hello_cannot_carry_is_refused(model: str) -> None:
+    assert _message({"upstreams": {"a": _http(models=[model])}}) == (
+        "upstreams.a.models has a model name that is not 1-128 characters "
+        "without control characters"
+    )
+
+
+def test_a_model_name_of_128_characters_is_kept() -> None:
+    assert parse({"upstreams": {"a": _http(models=["m" * 128])}}).upstreams[0].models == (
+        "m" * 128,
+    )
+
+
+def test_max_concurrency_over_what_hello_carries_is_refused() -> None:
+    assert parse({"upstreams": {"a": _http(max_concurrency=1024)}}).upstreams[
+        0
+    ].max_concurrency == (1024)
+    assert _message({"upstreams": {"a": _http(max_concurrency=2000)}}) == (
+        "upstreams.a.max_concurrency must be an integer in 1..1024"
+    )
+
+
+def test_the_hello_limits_refuse_at_load_with_a_config_error(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text('[upstreams.a]\nkind = "http"\nbase_url = "http://127.0.0.1:1"\n'
+                    'models = ["m"]\nmax_concurrency = 2000\n')  # fmt: skip
+    with pytest.raises(ConfigError) as ei:
+        load(path)
+    assert ei.value.key == "upstreams.a.max_concurrency"

@@ -153,7 +153,24 @@ def test_status_prints_today_the_last_lines_and_the_connector(state: Path, cfg: 
         "today 2026-11-29: requests 3 of 50, tokens 90 of no cap\n"
         "last requests:\n"
         "  2026-11-29T12:00:00+10:00  local  m1  200  30 tokens\n"
-        "connector: not built yet\n"
+        "connector: not running\n"
+    )
+
+
+def test_status_shows_a_running_connector_from_its_state_file(state: Path, cfg: Path) -> None:
+    import json
+    import os
+
+    (state / "connector.json").write_text(
+        json.dumps({"pid": os.getpid(), "hub": "wss://hub.example/aicli/connect",
+                    "state": "connected", "since": "2026-11-29T12:00:00+10:00",
+                    "account": "default"})
+    )  # fmt: skip
+    result = runner.invoke(cli.app, ["status", "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[-1] == (
+        "connector: connected to wss://hub.example/aicli/connect as default "
+        "since 2026-11-29T12:00:00+10:00"
     )
 
 
@@ -326,6 +343,24 @@ def test_connect_reads_the_token_from_the_environment_and_runs(
     ]
     assert result.output == "liteaicli: connected to the hub as account default\n"
     assert "pair-tok" not in result.output
+
+
+def test_connect_records_its_state_in_the_state_dir(
+    state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lite_aicli.connector import client
+
+    seen: list[object] = []
+
+    async def rec(config: Any, **kwargs: Any) -> int:
+        seen.append(kwargs.get("state_dir"))
+        return 0
+
+    monkeypatch.setattr(client, "run_until_signalled", rec)
+    monkeypatch.setenv("LITEAICLI_TOKEN", "pair-tok")
+    result = runner.invoke(cli.app, ["connect", "--config", str(_connect_cfg(tmp_path))])
+    assert result.exit_code == 0, result.output
+    assert seen == [state]
 
 
 def test_connect_reads_a_mode_600_token_file(
