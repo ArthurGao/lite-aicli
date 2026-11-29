@@ -151,3 +151,21 @@ def test_a_symlinked_file_is_not_followed(tmp_path: Path) -> None:
     state.mkdir()
     (state / "connector.json").symlink_to(target)
     assert status_line(state, **ALIVE).startswith("connector: unknown (cannot read connector.json")
+
+
+def test_a_connector_that_was_replaced_does_not_overwrite_the_live_one(tmp_path: Path) -> None:
+    """Two `connect` processes on one state dir: the one that lost its link (replaced, 4001) or
+    stopped must not turn the live connector's line into "reconnecting" or "not running"."""
+    old = ConnectorState(tmp_path, "wss://hub.example/c", now=Clock(), pid=1111)
+    new = ConnectorState(tmp_path, "wss://hub.example/c", now=Clock(), pid=2222)
+    old.set("connected", "alice")
+    new.set("connected", "alice")
+    old.set("reconnecting")
+    old.set("stopped")
+    data = read(tmp_path)
+    assert (data["pid"], data["state"], data["account"]) == (2222, "connected", "alice")
+    # The writer of record still records its own transitions; the next to connect takes over.
+    new.set("stopped")
+    assert (read(tmp_path)["pid"], read(tmp_path)["state"]) == (2222, "stopped")
+    old.set("connected", "bob")
+    assert (read(tmp_path)["pid"], read(tmp_path)["account"]) == (1111, "bob")

@@ -340,7 +340,9 @@ not automated.
   replace) with its `pid`, the `hub` URL (without user information, query or fragment), `state`
   (`connected`, `reconnecting` or `stopped`), `since` and the `account` from `welcome`. `liteaicli status`
   prints `connector: connected to <hub> as <account> since <time>`, `reconnecting to <hub> since <time>`, or
-  `not running` (no file, a dead pid, or `stopped`). It never holds the token. After a crash the file stays
+  `not running` (no file, a dead pid, or `stopped`). It never holds the token. Only the process that last
+  wrote `connected` writes `reconnecting` or `stopped`, so a connector that was replaced (4001) or a second
+  account's connector on the same state dir leaves the live one's line alone. After a crash the file stays
   until its pid is gone.
 
 ### 5.2 Configuration
@@ -386,7 +388,8 @@ cap is set.
 **As built in A1–A3.** The configuration also refuses what `connect` could not announce in `hello` (§4.2),
 with the numbers taken from the codec: more than 16 upstreams, more than 64 models in one upstream, a model
 name that is not 1–128 characters without control characters, a `max_concurrency` over 1024. So `load`,
-`doctor`, `serve` and `connect` all refuse such a file (exit 2), also for the local entrance.
+`doctor`, `serve` and `connect` all refuse such a file (exit 2; `doctor` reports it as a failed check, exit 1),
+also for the local entrance.
 
 ### 5.3 The `http` upstream
 

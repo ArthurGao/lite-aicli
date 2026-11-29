@@ -74,6 +74,11 @@ class ConnectorState:
             raise ValueError("only a connected state names an account")
         if self._last == (state, account):
             return
+        if state != "connected" and not self._ours():
+            # Another connector on this state dir connected after us (a replace, or a second
+            # account): its line stays; only the writer of record says "reconnecting" or "stopped".
+            self._last = (state, account)
+            return
         self._last = (state, account)
         data = {
             "pid": self._pid,
@@ -86,6 +91,14 @@ class ConnectorState:
             self._write(json.dumps(data).encode())
         except OSError as exc:
             _log.warning("could not write %s (%s)", self.path, exc.strerror or type(exc).__name__)
+
+    def _ours(self) -> bool:
+        """Whether the file is missing, unreadable, or was last written by this process."""
+        try:
+            data = json.loads(self.path.read_bytes())
+        except (OSError, ValueError):
+            return True
+        return not isinstance(data, dict) or data.get("pid") == self._pid
 
     def _write(self, raw: bytes) -> None:
         ensure_private_dir(self._dir)
