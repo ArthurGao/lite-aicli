@@ -8,14 +8,12 @@ The format is ported byte for byte from the llm-gateway implementation.
 """
 
 import html
-import json
-import math
 import re
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any
 
-from lite_aicli.drivers.wire import ChatRequest, ToolCall, Turn, compact_json
+from lite_aicli.drivers.wire import FINITE_JSON, ChatRequest, ToolCall, Turn, compact_json
 
 REPLY_INSTRUCTION = "Reply to the final user turn. Output only the reply."
 TOOL_INSTRUCTION = (
@@ -71,20 +69,7 @@ def _tool_call(call: ToolCall) -> str:
 _WRITTEN_CALL = re.compile(r'<tool_call\b[^>]*?\bname="([^"]+)"[^>]*>')
 
 
-def _refuse_constant(name: str) -> Any:
-    raise ValueError(f"{name} is not JSON")
-
-
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):  # 1e999 overflows to infinity
-        raise ValueError(f"{text} is not a finite number")
-    return value
-
-
-# NaN, Infinity, -Infinity and overflowing floats are not JSON numbers a call may carry: the hooks
-# refuse them, so such a call has no args.
-_DECODER = json.JSONDecoder(parse_constant=_refuse_constant, parse_float=_finite_float)
+_DECODER = FINITE_JSON  # non-finite numbers are refused: such a call has no args
 # Bounds on reading a reply back: each tag must not copy the whole rest of the text.
 _MAX_WRITTEN_CALLS = 16
 _MAX_ARGS_CHARS = 64_000

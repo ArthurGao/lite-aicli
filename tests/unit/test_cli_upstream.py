@@ -321,19 +321,28 @@ async def test_a_stream_without_aclose_is_still_served_and_closed_safely() -> No
     await reply.aclose()
 
 
-def test_a_missing_claude_extra_is_a_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def _refusing_import(
+    monkeypatch: pytest.MonkeyPatch, error: ImportError, module: str = "lite_aicli.drivers.claude"
+) -> None:
     import builtins
 
     real = builtins.__import__
 
     def refuse(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name.startswith("lite_aicli.drivers.claude"):
-            raise ModuleNotFoundError("No module named 'claude_agent_sdk' secret")
+        if name.startswith(module):
+            raise error
         return real(name, *args, **kwargs)
 
     for mod in [m for m in sys.modules if m.startswith("lite_aicli.drivers.claude")]:
         monkeypatch.delitem(sys.modules, mod)
     monkeypatch.setattr(builtins, "__import__", refuse)
+
+
+def test_a_missing_claude_extra_is_a_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    error = ModuleNotFoundError(
+        "No module named 'claude_agent_sdk' secret", name="claude_agent_sdk"
+    )
+    _refusing_import(monkeypatch, error)
 
     with pytest.raises(ConfigError) as raised:
         CliUpstream(CONFIG)
@@ -341,3 +350,14 @@ def test_a_missing_claude_extra_is_a_config_error(monkeypatch: pytest.MonkeyPatc
     assert raised.value.key == "upstreams.sub.driver"
     assert "lite-aicli[claude]" in str(raised.value)
     assert "secret" not in str(raised.value)
+
+
+def test_another_import_failure_propagates_as_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    error = ImportError("cannot import name 'x'", name="lite_aicli.drivers.claude.runner")
+    _refusing_import(monkeypatch, error)
+
+    with pytest.raises(ImportError) as raised:
+        CliUpstream(CONFIG)
+
+    assert raised.value is error
+    assert not isinstance(raised.value, ConfigError)

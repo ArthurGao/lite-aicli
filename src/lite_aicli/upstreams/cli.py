@@ -28,7 +28,12 @@ def _build_claude_driver(config: CliUpstreamConfig) -> Driver:
     try:
         from lite_aicli.drivers.claude.driver import ClaudeDriver
         from lite_aicli.drivers.claude.runner import ClaudeRunner, RunnerOptions
-    except ImportError:
+    except ImportError as exc:
+        if not (
+            isinstance(exc, ModuleNotFoundError)
+            and (exc.name or "").split(".")[0] == "claude_agent_sdk"
+        ):
+            raise
         raise ConfigError(
             "the `claude` extra is not installed: install it with "
             "`uv tool install 'lite-aicli[claude]'` or `pip install 'lite-aicli[claude]'`",

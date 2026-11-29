@@ -6,6 +6,7 @@ Error messages name the offending field and never quote caller text.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -108,6 +109,23 @@ def _content(value: Any, field: str, *, nullable: bool) -> str:
     return "\n".join(texts)
 
 
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # 1e999 overflows to infinity
+        raise ValueError(f"{text} is not a finite number")
+    return value
+
+
+# The one JSON reader for tool-call arguments (here and in the Claude prompt module): NaN,
+# Infinity, -Infinity and overflowing floats are not values a call may carry, and compact_json
+# could not write them back.
+FINITE_JSON = json.JSONDecoder(parse_constant=_refuse_constant, parse_float=_finite_float)
+
+
 def _tool_calls(raw: Any, field: str) -> tuple[ToolCall, ...]:
     if not isinstance(raw, list):
         raise _bad(field, "must be a list")
@@ -123,7 +141,7 @@ def _tool_calls(raw: Any, field: str) -> tuple[ToolCall, ...]:
         if not isinstance(name, str) or not _FUNCTION_NAME.fullmatch(name):
             raise _bad(f"{at}.function.name", _NAME_RULE)
         try:
-            parsed = json.loads(args) if isinstance(args, str) else None
+            parsed = FINITE_JSON.decode(args) if isinstance(args, str) else None
         except (ValueError, RecursionError):  # deep nesting raises RecursionError
             parsed = None
         if not isinstance(parsed, dict):

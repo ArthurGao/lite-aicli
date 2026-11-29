@@ -223,7 +223,22 @@ def test_row_assistant_null_content_with_tool_calls_is_empty_text() -> None:
     assert r.turns[1] == Turn("assistant", "", (ToolCall("c1", "f", {}),))
 
 
-@pytest.mark.parametrize("arguments", ["not json", "[1, 2]", '"s"', "3", "null"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "not json",
+        "[1, 2]",
+        '"s"',
+        "3",
+        "null",
+        '{"x":NaN}',
+        '{"x":Infinity}',
+        '{"x":-Infinity}',
+        '{"x":1e999}',
+        '{"a":[{"b":-1e999}]}',
+        '{"a":{"b":[NaN]}}',
+    ],
+)
 def test_row_tool_call_arguments_not_a_json_object(arguments: str) -> None:
     body = {
         "model": "m",
