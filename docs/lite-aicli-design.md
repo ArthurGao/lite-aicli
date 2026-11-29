@@ -31,6 +31,7 @@ here.
 | 2026-11-29 | Support every way a user can bring their own AI subscription, not only the local connector: the connector (Claude / ChatGPT subscriptions, needs a local install), GitHub Copilot through its official SDK and GitHub sign-in (nothing to install), the user's own chat app connected to the host over MCP (nothing to install), and local agent mode (§1 "Channels") | owner | What is wanted is "each user uses their own subscription instead of API calls"; requiring three local installs is a high bar for friends, and the channels differ in what the friend already pays for |
 | 2026-11-29 | The facade is the one thing a host calls; which channel serves an account is the account's setting, invisible to the host's role layer | proposed | A host should not branch on how a user pays. Adding a channel must not change a host |
 | 2026-11-29 | Not supported: keeping a user's CLI sign-in on the host's server so that nothing is installed locally | proposed | It is the one variant the terms name outright ("may not collect, store, or intermediate Claude.ai credentials or session tokens", §3), and it makes the host's operator the keeper of friends' credentials. Unlike the connector, there is no reading of the terms under which it is the user's own use. The owner may overrule this |
+| 2026-11-29 | The `copilot` channel is built last, after everything else in §14 | owner | "Copilot last; the others first" |
 | 2026-11-29 | The Copilot channel starts with a spike before any design of it is fixed | proposed | The Copilot SDK is an agent SDK, not a model endpoint: whether it can pass client-side tool calls and structured output through, and how use is counted, is unknown (§15) |
 | 2026-11-29 | The close-out is the same as the other lite modules: `/simplify` → read-only Codex review → fix or write down the rejection reason → re-run every check | owner | Workspace convention ("the same requirements as the others") |
 
@@ -362,14 +363,21 @@ A plain model call means, for every driver:
   a driver and are outside this promise.
 - **The subscription and nothing else.** The child's environment is the connector's with the variables that
   would switch billing or endpoint removed (for Claude: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-  `ANTHROPIC_BASE_URL`). A test asserts the child's environment.
+  `ANTHROPIC_BASE_URL`). A test asserts the child's environment. For Claude the SDK builds the child's
+  environment itself and cannot delete a variable, so the driver starts the CLI through `env -u …` by
+  subclassing the SDK's subprocess transport: private SDK API, pinned by a test against the locked version,
+  and POSIX only (§15, Windows).
+- **A second lock on billing.** When the CLI reports how it authenticated (for Claude: `apiKeySource` in its
+  first message) and the answer means an API key, the driver stops the run before the model is reached and
+  answers 502 naming the source.
 - **A fresh process per request**, at most `max_concurrency` at a time, stopped at `timeout_s` or on `cancel`,
   with the child process gone afterwards (asserted in tests with a fake binary).
 - The driver never reads the CLI's credential files; it may only check that the binary exists and report its
   version (`liteaicli doctor`).
 
-**The Claude driver (v1, extra `claude`).** It uses the official `claude-agent-sdk`, which starts the user's
-`claude` binary as a subprocess. Written from llm-gateway's measured notes (its design §7.3, §8.5), verified
+**The Claude driver (v1, extra `claude`).** It uses the official `claude-agent-sdk`, which starts a `claude`
+binary as a subprocess: the one bundled in the SDK's own wheel, matched to its version, using the sign-in the
+user made with Claude Code on that computer. Written from llm-gateway's measured notes (its design §7.3, §8.5), verified
 again against the installed SDK version before use (AGENTS rule 12):
 
 | Request | How it is carried |
@@ -379,15 +387,20 @@ again against the installed SDK version before use (AGENTS rule 12):
 | several turns | a tagged transcript (`<conversation><turn role=…>`) ending with an instruction to answer the last turn; earlier tool calls and results are written into it |
 | `tools` | offered to the model as in-process SDK tools; a hook defers every call, so the run ends with the calls and **nothing is executed**; they come back as `tool_calls` with `finish_reason: "tool_calls"` |
 | `response_format` (`json_schema`) | the SDK's `output_format`, with the extra turns its retry needs |
-| `stream: true` | the SDK's incremental text, re-framed as chat-completions SSE chunks; `usage` in the final chunk when asked for |
+| `stream: true`, no tools | the SDK's partial-message events (`include_partial_messages`), each text delta re-framed as a chat-completions SSE chunk as it arrives; `usage` in the final chunk when asked for. llm-gateway replays a finished reply instead, so this path has no measured notes: it is built on a fake from the SDK's types in L0 and proved on the real CLI in L2 |
+| `stream: true`, with tools or structured output | the reply is completed first and then sent as SSE chunks. A call the model wrote as text can only be read back from the whole reply (below), and a structured reply arrives whole |
 | `model` | passed through (it is already checked against the user's list) |
-| images, audio, `n > 1`, `logprobs`, `tool_choice` forcing a tool | 400 from the driver, naming the field: nothing is dropped silently |
-| `temperature`, `max_tokens` and other sampling settings the CLI cannot honour | 400 as well in v1; whether to accept and report them in a header instead is §15 |
+| images, audio, `n > 1`, `logprobs`, `response_format` of type `json_object` | 400 from the driver, naming the field |
+| settings the CLI has no way to honour: `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `seed`, `stop`, the penalties, `logit_bias`, `parallel_tool_calls`, and a `tool_choice` that forces a call (`required` or a named tool) | accepted, **not applied, and reported**: the driver lists them (`Driver.ignored(request)`) and each entrance puts the list in the reply header `X-LiteAICLI-Ignored-Params`. Host A sends `max_tokens` and, for structured replies, a forced tool choice (checked in its LLM client, 2026-11-29); refusing them would refuse every one of its calls. llm-gateway does the same and host A already runs on it. A forced call the model does not make comes back as text, and the host's own validation fails visibly |
+| `tool_choice: "none"` | the tools are not offered |
 
 **How the user's configuration is kept out** (the mechanism the rule above asks for). The driver passes the
 SDK an empty list of setting sources, so no user, project or local settings file is read, and with them no
-hooks and no configured MCP servers; it passes its own MCP server list (only the in-process server that
-carries the host's tools, or none) and an empty list of built-in tools, with the strictest permission mode.
+hooks and no configured MCP servers; empty lists of skills and plugins; its own MCP server list (only the
+in-process server that carries the host's tools, or none) with strict MCP configuration, so nothing else is
+merged in; an empty list of built-in tools with the `dontAsk` permission mode; and verbatim prompts, so a
+`@file` or a slash command in the host's text is text. These are the options llm-gateway runs with
+(claude-agent-sdk 0.2.174, bundled CLI 2.1.310).
 It does **not** move the CLI's configuration directory, because the sign-in lives there. Two checks: on the
 fake SDK, a test asserts these exact options on every call shape (L0); on the real CLI, the owner's live run
 (L2) is made with a user-level hook and a user-level MCP server deliberately installed, each of which writes
@@ -740,10 +753,10 @@ Every stage closes out by step 4 of the AGENTS.md Workflow.
 | A3 | v0.2.0 release wheel; README guide for the connector (the official CLI and its sign-in, `liteaicli`, pairing, run at login) | A fresh environment installs the wheel and the smoke script's connector ↔ hub run passes; the owner's live run through hub and connector recorded in the KB |
 | A4 | Host A adopts (in its repository, plan mode first): mount, provider entry, offline behaviour for interactive requests and background jobs | Host A's suite green; one role served through the connector end to end on the owner's machine; a job paused by "offline" resumes when the connector returns |
 | A5 | More drivers (§5.4, §9): Codex, Gemini CLI, Copilot CLI | The terms read again (§3) and the result recorded; each driver's flags verified against the installed version; a feature the driver lacks is a 400, tested |
-| D0 | Spike for the `copilot` channel (§9); may run at any time, needs the owner's Copilot account and a GitHub OAuth app; throwaway code | The five questions of §9 answered with evidence and written into this document; the owner decides whether D1 goes ahead |
-| D1 | The `copilot` channel behind the facade (§6.6): GitHub sign-in hand-off from the host, token storage, the channel, hub-side caps and usage record (§9) | Designed after D0. The end-to-end test of A2 passes unchanged against the channel with a fake SDK; two accounts never share a token; a call over an account's cap is refused and a stream that crosses it is cut, while a second account is unaffected; every call leaves a usage record for its account only; a revoked GitHub token is 503 |
 | M1 | The `mcp` channel, in the host's repository | The host's decision and acceptance |
 | A6 | Several accounts: `PgTokenStore`, token lifecycle per account; host-side work in the host's repository | Two accounts in one hub against PostgreSQL; a token cannot be used for another account; migration checked on an existing single-account deployment |
+| D0 | Spike for the `copilot` channel (§9); needs the owner's Copilot account and a GitHub OAuth app; throwaway code | The five questions of §9 answered with evidence and written into this document; the owner decides whether D1 goes ahead |
+| D1 | The `copilot` channel behind the facade (§6.6): GitHub sign-in hand-off from the host, token storage, the channel, hub-side caps and usage record (§9) | Designed after D0. The end-to-end test of A2 passes unchanged against the channel with a fake SDK; two accounts never share a token; a call over an account's cap is refused and a stream that crosses it is cut, while a second account is unaffected; every call leaves a usage record for its account only; a revoked GitHub token is 503 |
 | As needed | Agent mode (§9), browser pages calling the local endpoint (§9), a shared connection registry, binary bodies | — |
 
 ### Stage records
@@ -787,9 +800,9 @@ were handled.)
 
 ## 15. Open questions
 
-1. **Sampling settings the CLI cannot honour** (`temperature`, `max_tokens`): refuse with 400 (v1), or accept
-   and list them in a reply header as llm-gateway does. Depends on what host A's role layer sends; settled in
-   L0 against host A's real requests.
+1. Settled 2026-11-29 (§5.4): settings the CLI cannot honour are accepted and reported in
+   `X-LiteAICLI-Ignored-Params`, because host A sends `max_tokens` and a forced tool choice on its ordinary
+   calls.
 2. **Where the pairing token lives on macOS**: a mode-600 file in v1; the keychain is nicer and adds a
    dependency. Decide at A3 from how the friends actually install it.
 3. **How far the token estimate is from reported usage** (§5.5: bytes ÷ 3). It only has to err high; A1
