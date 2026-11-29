@@ -362,8 +362,14 @@ A plain model call means, for every driver:
   driver below. Settings an organisation enforces on the machine (managed policy) cannot be switched off by
   a driver and are outside this promise.
 - **The subscription and nothing else.** The child's environment is the connector's with the variables that
-  would switch billing or endpoint removed (for Claude: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-  `ANTHROPIC_BASE_URL`). A test asserts the child's environment. For Claude the SDK builds the child's
+  would switch billing, provider or endpoint removed. For Claude that is a rule, not a list, because the CLI
+  keeps adding names: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` always, plus every
+  variable present whose name starts with `ANTHROPIC_` or `CLAUDE_CODE_USE_`. The second prefix is the
+  provider switches (`CLAUDE_CODE_USE_BEDROCK`, `…_VERTEX`, `…_FOUNDRY`, `…_GATEWAY` and others in the bundled
+  CLI 2.1.310), which would send the call to the user's cloud account with no API key in sight, so the
+  `apiKeySource` check below would not catch it (found in the L0 task review; llm-gateway removes only the
+  three names). `CLAUDE_CODE_OAUTH_TOKEN` is a subscription sign-in and stays. A test asserts the child's
+  environment. For Claude the SDK builds the child's
   environment itself and cannot delete a variable, so the driver starts the CLI through `env -u …` by
   subclassing the SDK's subprocess transport: private SDK API, pinned by a test against the locked version,
   and POSIX only (§15, Windows).
