@@ -1,8 +1,10 @@
 # lite-aicli design document
 
-**Status: S0 done (2026-11-29): design confirmed by the owner after three design reviews. Nothing is built; next is L0, the Claude driver (§14). Repository
-github.com/ArthurGao/lite-aicli (public, §0). The first host is a personal learning web app
-that brings its own LLM layer (host A below, §12).**
+**Status: L0 done (2026-11-29): the Claude driver (one chat-completions request → one run of the official CLI
+as a plain model call → one reply or a stream of chunks), proved on a fake SDK only; nothing has run against
+the real CLI yet (that is L2, §14). S0 done the same day. Next: L1, the upstream layer and the local entrance.
+Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a personal learning web app that
+brings its own LLM layer (host A below, §12).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
 ## 0. Decision log
@@ -361,21 +363,30 @@ A plain model call means, for every driver:
   the home directory), so each driver names the mechanism it uses and has a test for it; see the Claude
   driver below. Settings an organisation enforces on the machine (managed policy) cannot be switched off by
   a driver and are outside this promise.
-- **The subscription and nothing else.** The child's environment is the connector's with the variables that
-  would switch billing, provider or endpoint removed. For Claude that is a rule, not a list, because the CLI
-  keeps adding names: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` always, plus every
-  variable present whose name starts with `ANTHROPIC_` or `CLAUDE_CODE_USE_`. The second prefix is the
-  provider switches (`CLAUDE_CODE_USE_BEDROCK`, `…_VERTEX`, `…_FOUNDRY`, `…_GATEWAY` and others in the bundled
-  CLI 2.1.310), which would send the call to the user's cloud account with no API key in sight, so the
-  `apiKeySource` check below would not catch it (found in the L0 task review; llm-gateway removes only the
-  three names). `CLAUDE_CODE_OAUTH_TOKEN` is a subscription sign-in and stays. A test asserts the child's
-  environment. For Claude the SDK builds the child's
-  environment itself and cannot delete a variable, so the driver starts the CLI through `env -u …` by
-  subclassing the SDK's subprocess transport: private SDK API, pinned by a test against the locked version,
-  and POSIX only (§15, Windows).
-- **A second lock on billing.** When the CLI reports how it authenticated (for Claude: `apiKeySource` in its
-  first message) and the answer means an API key, the driver stops the run before the model is reached and
-  answers 502 naming the source.
+- **The subscription and nothing else, and no configuration by environment.** A CLI reads much more from
+  its environment than a key: provider switches, endpoints, plugin directories, settings paths. The child's
+  environment is therefore the connector's with every variable of the CLI's own namespaces removed, except
+  what the sign-in needs. For Claude: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL`
+  always, plus every variable present named `CLAUDECODE` or starting with `ANTHROPIC_`, `CLAUDE_CODE_` or
+  `CLAUDE_`. Kept: `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR` (the sign-in), and the names the SDK
+  itself sets for its child (`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_AGENT_SDK_VERSION`,
+  `CLAUDE_CODE_SDK_READS_SESSION_STATE`). A prefix rule, because the CLI keeps adding names; the bundled CLI
+  2.1.310 has seven provider switches (`CLAUDE_CODE_USE_BEDROCK`, `…_VERTEX`, `…_FOUNDRY`, `…_GATEWAY` …) that
+  would bill the user's cloud account with no API key in sight, and `CLAUDE_CODE_PLUGIN_DIRS`,
+  `CLAUDE_CODE_API_BASE_URL`, `CLAUDE_CODE_MANAGED_SETTINGS_PATH` and others that would bring configuration
+  in past the options below (found in L0's reviews; llm-gateway removes only the three names). A test starts
+  a real child process through the driver's command prefix and asserts its environment. For Claude the SDK
+  builds the child's environment itself and cannot delete a variable, so the driver starts the CLI through
+  `env -u …` by subclassing the SDK's subprocess transport: private SDK API, pinned by a test against the
+  locked version, and POSIX only (§15, Windows). The SDK's own `env` option could put a name back after that,
+  so the driver refuses to run when it carries one.
+- **A second lock on billing, failing closed.** The CLI reports how it authenticated (for Claude:
+  `apiKeySource` in its first message). Only the value that means "no API key in use" (`none`: a claude.ai
+  sign-in) lets the run go on. Any other value stops it before the model is reached, with 502
+  `liteaicli_api_billing` naming the source when it is a known one: an API key from the environment, a key
+  helper, or `/login managed key`, which is a Console API key stored by `/login` and billed per token (a
+  list of two "bad" sources let that third one through until L0's final review). If the report never
+  comes, the run stops the same way: nothing is yielded or accepted before the lock has passed.
 - **A fresh process per request**, at most `max_concurrency` at a time, stopped at `timeout_s` or on `cancel`,
   with the child process gone afterwards (asserted in tests with a fake binary).
 - The driver never reads the CLI's credential files; it may only check that the binary exists and report its
@@ -391,13 +402,15 @@ again against the installed SDK version before use (AGENTS rule 12):
 | `system` / `developer` messages | merged into the SDK's `system_prompt` (the CLI's preset prompt is not used) |
 | one user message | the prompt as is |
 | several turns | a tagged transcript (`<conversation><turn role=…>`) ending with an instruction to answer the last turn; earlier tool calls and results are written into it |
-| `tools` | offered to the model as in-process SDK tools; a hook defers every call, so the run ends with the calls and **nothing is executed**; they come back as `tool_calls` with `finish_reason: "tool_calls"` |
-| `response_format` (`json_schema`) | the SDK's `output_format`, with the extra turns its retry needs |
+| `tools` | offered to the model as in-process SDK tools; a hook defers every call, so the run ends with the calls and **nothing is executed**; they come back as `tool_calls`. A name must match `^[A-Za-z0-9_-]{1,64}$` and be unique among the offered tools (400 otherwise): names reach the CLI's allowed-tools argument, where commas and parentheses are delimiters. A schema without `properties` is completed to `{"type": "object", "properties": {}, …}` before the SDK sees it, because the SDK would otherwise read it as a map of parameter names |
+| `finish_reason` | `tool_calls` exactly when the reply carries calls; otherwise mapped from the CLI's stop reason (`stop`, `length`, `content_filter`). A run that stopped to hand back a call but carries none is a 502, never a reply that tells the client to look for calls that are not there |
+| `response_format` (`json_schema`) | the SDK's `output_format`, with the extra turns its retry needs. With tools offered as well, the defer hook leaves the CLI's own structured-output tool alone. A model that answers in prose where a schema was asked comes back as that prose with `stop`; the host's own validation then fails visibly |
 | `stream: true`, no tools | the SDK's partial-message events (`include_partial_messages`), each text delta re-framed as a chat-completions SSE chunk as it arrives; `usage` in the final chunk when asked for. llm-gateway replays a finished reply instead, so this path has no measured notes: it is built on a fake from the SDK's types in L0 and proved on the real CLI in L2 |
 | `stream: true`, with tools or structured output | the reply is completed first and then sent as SSE chunks. A call the model wrote as text can only be read back from the whole reply (below), and a structured reply arrives whole |
 | `model` | passed through (it is already checked against the user's list) |
 | images, audio, `n > 1`, `logprobs`, `response_format` of type `json_object` | 400 from the driver, naming the field |
-| settings the CLI has no way to honour: `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `seed`, `stop`, the penalties, `logit_bias`, `parallel_tool_calls`, and a `tool_choice` that forces a call (`required` or a named tool) | accepted, **not applied, and reported**: the driver lists them (`Driver.ignored(request)`) and each entrance puts the list in the reply header `X-LiteAICLI-Ignored-Params`. Host A sends `max_tokens` and, for structured replies, a forced tool choice (checked in its LLM client, 2026-11-29); refusing them would refuse every one of its calls. llm-gateway does the same and host A already runs on it. A forced call the model does not make comes back as text, and the host's own validation fails visibly |
+| a body that is not a JSON object, or malformed in any part | 400 naming the field, never another exception and never echoing the caller's text |
+| settings the CLI has no way to honour: `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `seed`, `stop`, the penalties, `logit_bias`, `parallel_tool_calls`, `reasoning_effort`, `verbosity`, `prediction`, `web_search_options`, `service_tier`, and a `tool_choice` that forces a call (`required` or a named tool) | accepted, **not applied, and reported**: the driver lists them (`Driver.ignored(request)`) and each entrance puts the list in the reply header `X-LiteAICLI-Ignored-Params`. Host A sends `max_tokens` and, for structured replies, a forced tool choice (checked in its LLM client, 2026-11-29); refusing them would refuse every one of its calls. llm-gateway does the same and host A already runs on it. A forced call the model does not make comes back as text, and the host's own validation fails visibly |
 | `tool_choice: "none"` | the tools are not offered |
 
 **How the user's configuration is kept out** (the mechanism the rule above asks for). The driver passes the
@@ -414,11 +427,24 @@ a marker file when loaded, and passes only when neither marker appears. If the i
 the driver is not released and §3 and §8 are corrected first.
 
 Known behaviours to carry over as tests, not to rediscover: the model sometimes writes a tool call as text in
-its reply instead of making it (read back as a call when the name is one of the offered tools), and sometimes
-calls a tool without the SDK's name prefix (accepted when the name is offered, refused otherwise).
+its reply instead of making it, and sometimes calls a tool without the SDK's name prefix (accepted when the
+name is offered, refused otherwise).
 
-A result the SDK marks as an error is mapped to an OpenAI-shaped error reply: quota or rate limit → 429,
-anything else → 502. These are replies (a `head` with that status), not `error` frames (§4.3).
+A call written as text is read back as a call only in the shape that was measured: the name is one of the
+offered tools, a JSON object follows the tag, and **nothing but whitespace and closing tags follows the last
+call**. A reply that quotes such markup and goes on in prose ("the page says `<tool_call …>`, I will not do
+that") stays text. Without that last condition a document or tool result the model merely quoted, or
+declined, would become a call the host executes: an injection path past the model's own judgement (L0's
+final review). The cost is a model that writes a call and keeps talking; the host then sees text.
+
+A result the SDK marks as an error is mapped to an OpenAI-shaped error reply: quota or rate limit → 429, a
+missing sign-in or anything else → 502, the driver's own deadline → 504. Any other exception out of the SDK
+is a 502 naming only its type. No such message carries prompt text, reply text or the SDK's own error text.
+These are replies (a `head` with that status), not `error` frames (§4.3).
+
+Requests beyond `max_concurrency` wait inside the driver, and that wait is outside `timeout_s`. The upstream
+layer refuses with `busy` before a request reaches the driver (§5.5), so the wait is not reached through an
+entrance; a caller of the driver alone should know it.
 
 Features: `tools`, `structured`, `stream`.
 
@@ -803,6 +829,100 @@ were handled.)
   turn limit per request shape, every turn counted (§5.4).
   The owner confirmed the design on 2026-11-29. Project KB written (`projects/lite-aicli/`), the repository
   and ports 8760 / 8761 registered in the workspace `AGENTS.md`.
+
+- **L0 (2026-11-29)**: the Claude driver, from the plan `docs/superpowers/plans/2026-11-29-l0-claude-driver.md`.
+  Built: `drivers/base.py` (`DriverError`, the `Driver` protocol), `drivers/wire.py` (request parsing, reply
+  and chunk builders, vendor-neutral, standard library only), `drivers/claude/prompt.py` (the transcript
+  prompt, the written-call reader), `drivers/claude/runner.py` (the SDK call: isolation, environment scrub,
+  billing lock, deferral, limits, cleanup, error mapping), `drivers/claude/driver.py` (`ClaudeDriver.complete`
+  and `.stream`). 301 tests, all on a fake SDK; ruff, ruff format, mypy strict and `pytest -W error` clean.
+  Six coding tasks, each built by one subagent and reviewed by another, then `/simplify`, a Codex review and a
+  whole-branch review, and two fix rounds.
+
+  **Rule → test** (§5.4; files under `tests/unit/`):
+  - No tools of the CLI's own; none of the user's configuration; strict MCP; verbatim prompts →
+    `test_claude_runner.py`: `test_isolation_options_for_a_plain_call`, `test_isolation_holds_on_every_call_shape`.
+  - A fixed number of turns → `test_turn_limit_follows_the_request_shape`, `test_an_empty_schema_is_still_a_schema`.
+  - An empty temporary directory, removed → `test_the_cwd_is_a_fresh_empty_directory_removed_afterwards`,
+    `test_a_failed_run_leaves_no_cwd_behind`.
+  - The subscription and nothing else, no configuration by environment → `test_the_command_unsets_the_three_variables`,
+    `test_the_command_unsets_every_claude_variable_but_the_sign_in`, `test_the_env_prefix_really_drops_the_variables`
+    (a real child process), `test_options_env_may_not_carry_a_scrubbed_name`,
+    `test_a_scrubbed_name_in_options_env_stays_a_runtime_error`.
+  - The billing lock, failing closed → `test_a_known_api_key_source_stops_before_any_text`,
+    `test_an_unrecognised_key_source_stops_without_being_echoed`, `test_anything_before_a_confirmed_sign_in_is_refused`,
+    `test_the_subscription_key_source_runs`.
+  - A fresh process per request, bounded, stopped on timeout or cancel → `test_concurrency_is_bounded_by_the_limit`,
+    `test_timeout_is_504_and_closes_the_generator`, `test_the_timeout_counts_from_the_start_of_the_run`,
+    `test_cancellation_closes_the_generator_and_removes_the_cwd`,
+    `test_closing_the_stream_early_closes_the_generator_and_frees_the_slot`.
+  - `system` / one user message / several turns / tool history → `test_claude_prompt.py`:
+    `test_single_user_turn_is_the_prompt_as_is`, `test_two_turns_become_a_transcript_ending_with_the_reply_instruction`,
+    `test_tool_history_uses_the_tool_instruction`, `test_a_turn_cannot_forge_another_turn`,
+    `test_a_tool_result_cannot_forge_a_turn`, `test_attribute_values_and_arguments_are_escaped`.
+  - `tools` handed back and never run; names and schemas → `test_offered_tools_are_deferred_and_never_run`,
+    `test_a_bare_offered_name_is_accepted_and_an_unknown_name_is_502`,
+    `test_a_tool_schema_reaches_the_model_unchanged_but_for_the_added_keys`; `test_claude_driver.py`:
+    `test_a_tool_call_is_handed_back`; `test_wire.py`: the tool-name and schema-type rows.
+  - `finish_reason` → `test_finish_reasons`, `test_a_tool_use_with_stop_reason_end_turn_finishes_as_tool_calls`,
+    `test_a_deferred_run_without_a_host_call_is_a_502`.
+  - `response_format` → `test_structured_reply_is_compact_json_and_the_schema_reaches_the_sdk`,
+    `test_with_a_schema_the_hook_gives_no_decision_for_the_structured_output_tool`,
+    `test_a_falsy_structured_value_is_still_the_content`.
+  - Streaming, incremental and buffered → `test_incremental_stream_is_exact`, `test_text_without_deltas_is_sent_once`,
+    `test_stream_with_tools_is_buffered_and_carries_indexed_tool_calls`, `test_stream_with_a_schema_is_buffered`,
+    `test_a_failure_mid_stream_raises_after_the_chunks_and_sends_no_final_chunk`,
+    `test_a_failed_buffered_stream_yields_zero_chunks`, `test_closing_the_stream_closes_the_sdk_generator`.
+  - Unsupported fields are 400; a malformed body is 400 → `test_wire.py` (one test per row of the plan's table,
+    plus non-object bodies and deep nesting); `test_a_bad_request_is_a_400_and_the_sdk_is_never_called`.
+  - Settings accepted, not applied, reported → `test_ignored_lists_what_the_cli_cannot_apply` and the
+    `ignored_params` tests in `test_wire.py`.
+  - A call written as text → `test_a_call_written_as_text_is_read_back`,
+    `test_written_markup_followed_by_anything_but_closing_tags_stays_text`,
+    `test_a_named_reference_without_a_semicolon_cannot_hide_what_follows`,
+    `test_any_call_written_by_the_transcript_reads_back_exactly` (property test).
+  - Error mapping, and no caller or model text in errors → `test_error_mapping`,
+    `test_any_other_sdk_exception_is_a_502_naming_only_its_type`, `test_error_messages_never_quote_model_text`,
+    `test_a_result_error_says_why_without_the_prompt`; `test_wire.py`: `test_error_message_never_contains_caller_text`.
+  - Layers → `test_layers.py`. Tests reach nothing but loopback → `test_conftest_sockets.py`.
+
+  **Review findings and what was done.** Task reviews: a deeply nested tool-call arguments string raised
+  `RecursionError` (fixed, 400); the three-name environment list missed the provider switches (fixed by a
+  prefix rule, then widened below). `/simplify`: one `compact_json`, one `host_tool_name`, a quota helper,
+  shared test helpers, parametrized tests; an empty schema is still a schema; a 429 `ResultError` is a quota
+  error. Codex (whole branch): a request body that is not an object raised `AttributeError` (fixed, 400).
+  Whole-branch review, all accepted and fixed: (C1) the billing lock was a list of two bad sources and let
+  `/login managed key`, a Console API key, run → an allowlist that fails closed; (I1) the SDK rewrote a tool
+  schema without `properties` into a parameter map → completed before the SDK sees it; (I2) `CLAUDE_CODE_*`
+  configuration by environment (plugin dirs, endpoint, settings paths) was outside the scrub → the rule of
+  §5.4; (I3) exceptions other than the SDK's own escaped with raw text, and an inner timeout was reported as
+  the driver's deadline → 502 naming only the type, 504 only on the driver's deadline; (I4) `finish_reason`
+  and `tool_calls` could disagree → derived from the calls, 502 for a deferral with nothing to hand back;
+  (I5) tool names were not validated and reach a delimited CLI argument → the name rule; (I6) the written-call
+  read-back fired on markup the model only quoted or declined → only at the end of the reply. The first fix
+  of (I6) computed the end of the JSON through an HTML-unescape position map and was wrong for a named
+  reference without a semicolon (`{"to":"evil@x&amp"}Declined.` still became a call); the second round deleted
+  the map: the JSON is read from the raw text and its strings unescaped afterwards. A second reviewer then
+  attacked the rule with some forty inputs and found none that yields a call with prose after it.
+  Rejected or left: reordering the slot and the directory cleanup (milliseconds); merging the three
+  environment-command tests (explicit expected values are the point); a lazy role chunk (the early chunk gives
+  the client its first byte); driver-owned `IGNORABLE` (no second driver yet). Known and accepted: the
+  closing-tag pattern accepts any single-token closing tag, so a one-word refusal shaped as a tag would pass;
+  text inside the opening tag's attributes is not examined; `NaN` in written arguments is read and would be
+  written back as invalid JSON (to fix in L1: refuse non-finite numbers in the reader).
+
+  **What L0 could not prove; L2's live run must** (the checklist for that run): closing the SDK generator
+  really ends the child process; an empty tool list makes allowed-tool entries inert; `apiKeySource` is `none`
+  for a claude.ai sign-in, arrives before any content, and the abort lands before the model is billed; the
+  sign-in survives the environment scrub (the keep-list is enough); a user-level hook, MCP server and plugin
+  directory are not loaded (marker files; add `CLAUDE_CODE_PLUGIN_DIRS` to that test); the real shape of
+  partial-message events; `usage` is the total over turns; with tools and a schema together, whether the CLI's
+  structured-output tool passes through the PreToolUse hook; whether the CLI adds context of its own to an
+  empty system prompt.
+
+  **For the owner**: llm-gateway shares the billing-lock list, the three-name environment scrub, the tool
+  schema rewrite, the unmapped exceptions, the `finish_reason` mismatch, the unvalidated tool names and the
+  wide read-back (its code is where this was ported from). It was not changed.
 
 ## 15. Open questions
 

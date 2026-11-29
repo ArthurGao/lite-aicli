@@ -24,10 +24,12 @@ If a change must contradict the design, update the design in the same change and
 
 ## Current stage
 
-**S0 done 2026-11-29**: repository, design, agent guides, project KB, registration in the workspace `AGENTS.md`
-(ports 8760 / 8761); three design reviews (a Claude subagent, then Codex twice), 13 findings, all handled
-(design §14 stage records); design confirmed by the owner. Nothing is built. Next: L0, the Claude driver
-(design §14).
+**S0 done 2026-11-29**: repository, design, agent guides, project KB, workspace registration (ports 8760 / 8761).
+**L0 done 2026-11-29**: the Claude driver — `drivers/wire.py`, `drivers/claude/{prompt,runner,driver}.py`
+(design §5.4); 301 tests on a fake SDK; `/simplify`, a Codex review and a whole-branch review handled (design
+§14 stage records, with the list of what only a real CLI run can prove). The driver is not usable by itself
+yet: configuration, the model list, caps and the local entrance are L1. Nothing has run against the real CLI
+(L2, owner-run). Next: L1 (design §14).
 
 ## Rules
 
@@ -82,11 +84,12 @@ httpx, typer; extra `claude`: claude-agent-sdk; extras `serve` and `hub`: starle
 
 ## Commands
 
-(From A0; none exist yet.)
+(`liteaicli` commands arrive with L1 and later stages; the first two lines work today.)
 
 ```
-uv run pytest                                   # every test, no network
-uv run ruff check && uv run ruff format --check && uv run mypy
+uv sync --all-extras                            # once
+uv run pytest -q && uv run pytest -q -W error   # every test, no network, no real CLI
+uv run ruff check && uv run ruff format --check && uv run mypy   # run each and read its exit status; do not pipe through tail
 uv run liteaicli doctor                         # configuration, file modes, upstreams reachable
 uv run liteaicli serve                          # the local endpoint, loopback :8761 (extra `serve`)
 uv run liteaicli connect                        # the connector (dials out; opens no port)

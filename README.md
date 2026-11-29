@@ -10,7 +10,9 @@ official CLI, instead of on an API key.
 - **Connector + hub**: for an app hosted elsewhere. `liteaicli connect` runs on your computer, dials out to the
   app and opens no port; the hub (`lite_aicli.hub`) is mounted in the app.
 
-**Status: design draft (2026-11-29). Nothing is built yet.** See `docs/lite-aicli-design.md`.
+**Status (2026-11-29): the Claude driver is built and tested on a fake SDK (stage L0). It has not run against
+the real CLI, and there is no command or endpoint to use yet (stages L1 and L2).** See
+`docs/lite-aicli-design.md`.
 
 ## Read this first
 
