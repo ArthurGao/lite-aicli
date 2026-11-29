@@ -8,6 +8,7 @@ CASES = [
     (errors.UnsupportedFeature, 400, "liteaicli_unsupported_feature"),
     (errors.Busy, 429, "liteaicli_busy"),
     (errors.OverLimit, 429, "liteaicli_over_limit"),
+    (errors.UsageUnavailable, 503, "liteaicli_usage_unavailable"),
     (errors.UpstreamUnreachable, 502, "liteaicli_upstream_unreachable"),
     (errors.UpstreamLost, 502, "liteaicli_upstream_lost"),
 ]

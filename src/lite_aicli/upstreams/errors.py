@@ -42,6 +42,12 @@ class OverLimit(AicliError):
     status, type = 429, "liteaicli_over_limit"
 
 
+class UsageUnavailable(AicliError):
+    """The day's usage could not be counted, so the request is not run."""
+
+    status, type = 503, "liteaicli_usage_unavailable"
+
+
 class UpstreamUnreachable(AicliError):
     status, type = 502, "liteaicli_upstream_unreachable"
 
