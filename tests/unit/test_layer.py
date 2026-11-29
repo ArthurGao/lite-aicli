@@ -51,6 +51,14 @@ class Clock:
         return self.now
 
 
+class Mono:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 class Feed:
     """One scripted reply: chunks (or exceptions) are pushed; END ends it."""
 
@@ -100,6 +108,7 @@ class FakeUpstream:
         self.calls: list[tuple[bytes, dict[str, Any]]] = []
         self.open_raises: BaseException | None = None
         self.closed = False
+        self.trust_reported_usage = True
 
     async def open(self, body: bytes, parsed: Mapping[str, Any]) -> UpstreamReply:
         self.calls.append((body, dict(parsed)))
@@ -147,6 +156,7 @@ class Env:
     ) -> None:
         self.state = tmp_path / "state"
         self.clock = Clock(now or at(29))
+        self.mono = Mono()
         self.fakes: dict[str, FakeUpstream] = {}
 
         def build(c: UpstreamConfig) -> Upstream:
@@ -155,7 +165,13 @@ class Env:
             self.fakes[c.name] = fake
             return fake
 
-        self.layer = Upstreams(cfg or config(), state_dir=self.state, clock=self.clock, build=build)
+        self.layer = Upstreams(
+            cfg or config(),
+            state_dir=self.state,
+            clock=self.clock,
+            build=build,
+            monotonic=self.mono,
+        )
         self.store = UsageStore(self.state, self.clock)
 
     @property
@@ -306,9 +322,9 @@ async def test_daily_tokens_at_cap_refuses_at_once_until_midnight(tmp_path: Path
 async def test_in_flight_estimates_count_at_arrival(tmp_path: Path) -> None:
     raw = body()
     first = estimate_tokens(len(raw))
-    env = Env(tmp_path, config(limits={"daily_tokens": 90 + first}))
+    env = Env(tmp_path, config(limits={"daily_tokens": 90 + 2 * first}))
     env.store.add(tokens=90)
-    reply = await env.layer.open(raw)  # 90 + its own estimate is at the cap only with it
+    reply = await env.layer.open(raw)  # 90 + its own estimate stays below the cap
     with pytest.raises(OverLimit):
         await env.layer.open(raw)
     assert len(env.a.calls) == 1
@@ -398,7 +414,9 @@ async def test_cli_upstream_second_request_is_busy_at_once(tmp_path: Path) -> No
 # --- step 7: counting -----------------------------------------------------------------------------
 
 
-async def test_request_that_cannot_be_counted_is_refused(tmp_path: Path) -> None:
+async def test_request_that_cannot_be_counted_is_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     blocker = tmp_path / "file"
     blocker.write_text("")
     env = Env(tmp_path)
@@ -408,11 +426,11 @@ async def test_request_that_cannot_be_counted_is_refused(tmp_path: Path) -> None
         clock=env.clock,
         build=lambda c: FakeUpstream(c.name, c.models, FEATURES, c.max_concurrency),
     )
-    with pytest.raises(UsageUnavailable) as info:
+    with caplog.at_level(logging.WARNING), pytest.raises(UsageUnavailable) as info:
         await env.layer.open(body())
     assert info.value.status == 503
-    assert str(blocker / "state") in info.value.message
-    assert "hi" not in info.value.message.replace(str(blocker), "")
+    assert info.value.message == "usage could not be recorded"
+    assert str(blocker / "state") in caplog.text  # the path goes only to the local log
     up = env.layer.upstreams[0]
     assert isinstance(up, FakeUpstream) and up.calls == []
     with pytest.raises(UsageUnavailable):  # the slot was given back: still unavailable, not busy
@@ -451,7 +469,7 @@ async def test_two_in_flight_the_one_that_crosses_is_cut(tmp_path: Path) -> None
     sse = {"content-type": "text/event-stream"}
     b_last = b'data: {"choices":[],"usage":{"total_tokens":5}}\n\n'
     est_a1 = estimate_tokens(len(raw_a) + 30)
-    est_b = estimate_tokens(len(raw_b) + len(b_last))
+    est_b = estimate_tokens(len(raw_b))  # b_last carries no content
     cap = est_a1 + est_b + 5  # A's second 30 bytes cross it
     env = Env(tmp_path, config(limits={"daily_tokens": cap}), b_features=FEATURES)
     feed_a = Feed(b"a" * 30, end=False, headers=sse)
@@ -752,3 +770,240 @@ def test_importing_the_layer_loads_no_server_or_sdk() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+# --- fix round 1 ---------------------------------------------------------------------------------
+
+
+def _delta(text: str) -> bytes:
+    chunk = {"id": "c", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}}]}
+    chunk["choices"][0]["delta"] = {"content": text}  # type: ignore[index]
+    return b"data: " + json.dumps(chunk).encode() + b"\n\n"
+
+
+SSE = {"content-type": "text/event-stream"}
+
+
+async def test_sse_estimate_counts_content_not_framing(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    lines = [_delta("ab") for _ in range(1000)]
+    framing = sum(len(line) for line in lines)
+    done = len(b"data: [DONE]")  # not JSON, so its raw bytes count
+    cap = estimate_tokens(len(raw) + 2000 + done) + 1  # far below what the wire bytes would count
+    assert estimate_tokens(len(raw) + framing) >= cap
+    env = Env(tmp_path, config(limits={"daily_tokens": cap}))
+    env.a.feeds.append(Feed(*lines, b"data: [DONE]\n\n", headers=SSE))
+    got = await drain(await env.layer.open(raw))
+    assert len(got) == 1001
+    assert env.store.today().tokens == estimate_tokens(len(raw) + 2000 + done)
+
+
+async def test_sse_whose_content_crosses_the_cap_is_still_cut(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    cap = estimate_tokens(len(raw) + 300)  # reached by the 150th delta of two bytes
+    env = Env(tmp_path, config(limits={"daily_tokens": cap}))
+    feed = Feed(*[_delta("ab") for _ in range(1000)], headers=SSE)
+    env.a.feeds.append(feed)
+    reply = await env.layer.open(raw)
+    got: list[bytes] = []
+    with pytest.raises(OverLimit):
+        async for c in reply.chunks:
+            got.append(c)
+    assert len(got) == 149
+    assert feed.closed == 1
+
+
+async def test_sse_content_counts_reasoning_and_tool_call_text(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    delta = {
+        "reasoning_content": "思考",  # 6 UTF-8 bytes
+        "tool_calls": [{"index": 0, "function": {"name": "get", "arguments": '{"a":1}'}}],
+    }
+    line = b"data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}).encode() + b"\n\n"
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(line, headers=SSE))
+    await drain(await env.layer.open(raw))
+    assert env.store.today().tokens == estimate_tokens(len(raw) + 6 + 3 + 7)
+
+
+async def test_sse_lines_that_do_not_parse_or_are_too_long_count_raw(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    bad = b"data: {not json"
+    long_line = b'data: {"choices":[{"delta":{"content":"' + b"x" * 70_000 + b'"}}]}'
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(bad + b"\n\n", long_line[:40_000], long_line[40_000:] + b"\n\n"))
+    env.a.feeds[0].headers = SSE
+    await drain(await env.layer.open(raw))
+    assert env.store.today().tokens == estimate_tokens(len(raw) + len(bad) + len(long_line))
+
+
+async def test_json_reply_still_counts_wire_bytes(tmp_path: Path) -> None:
+    raw = body()
+    reply_body = json.dumps({"choices": [{"message": {"content": "ab"}}]}).encode()
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(reply_body))
+    await drain(await env.layer.open(raw))
+    assert env.store.today().tokens == estimate_tokens(len(raw) + len(reply_body))
+
+
+@pytest.mark.parametrize(("extra", "accepted"), [(0, False), (1, True)])
+async def test_arrival_counts_the_requests_own_estimate(
+    tmp_path: Path, extra: int, accepted: bool
+) -> None:
+    raw = body()
+    env = Env(tmp_path, config(limits={"daily_tokens": 40 + estimate_tokens(len(raw)) + extra}))
+    env.store.add(tokens=40)
+    env.a.feeds.append(Feed())  # an empty reply adds nothing to the estimate
+    if accepted:
+        await drain(await env.layer.open(raw))
+    else:
+        with pytest.raises(OverLimit):
+            await env.layer.open(raw)
+    assert len(env.a.calls) == (1 if accepted else 0)
+
+
+async def test_request_cap_holds_against_another_process_between_check_and_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = Env(tmp_path, config(limits={"daily_requests": 1}))
+    other = UsageStore(env.state, env.clock)  # stands for a second process on the same state dir
+    real_today = UsageStore.today
+
+    def stale_today(self: UsageStore) -> Any:
+        seen = real_today(self)
+        if self is not other:
+            other.add(requests=1)  # the other process counts its request right after our check
+        return seen
+
+    monkeypatch.setattr(UsageStore, "today", stale_today)
+    with pytest.raises(OverLimit):
+        await env.layer.open(body())
+    assert env.calls() == 0
+    monkeypatch.setattr(UsageStore, "today", real_today)
+    assert env.store.today().requests == 1  # ours was never added
+    env.clock.now = at(30)
+    await drain(await env.layer.open(body()))  # the slot was given back
+
+
+async def test_day_total_is_reread_at_most_every_250_ms(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    env = Env(tmp_path, config(limits={"daily_tokens": 1000}))
+    other = UsageStore(env.state, env.clock)
+    feed = Feed(_delta("a"), end=False, headers=SSE)
+    env.a.feeds.append(feed)
+    reply = await env.layer.open(raw)
+    assert await reply.chunks.__anext__() == _delta("a")
+    other.add(tokens=990)  # another process
+    env.mono.now += 0.249
+    feed.push(_delta("b"))
+    assert await reply.chunks.__anext__() == _delta("b")  # not re-read yet
+    env.mono.now += 0.001
+    feed.push(_delta("c"))
+    with pytest.raises(OverLimit):
+        await reply.chunks.__anext__()
+    await reply.aclose()
+
+
+async def test_tokens_added_in_this_process_are_seen_without_a_reread(tmp_path: Path) -> None:
+    raw_b = body(model="m3", stream=True)
+    sent = b'{"x":"' + b"y" * 3000 + b'"}'
+    est_a = estimate_tokens(len(body()) + len(sent))
+    cap = estimate_tokens(len(raw_b) + 1) + est_a + 1  # B's second delta crosses only with A's
+    env = Env(tmp_path, config(limits={"daily_tokens": cap}), b_features=FEATURES)
+    feed_b = Feed(_delta("a"), end=False, headers=SSE)
+    env.b.feeds.append(feed_b)
+    env.a.feeds.append(Feed(sent))
+    reply_b = await env.layer.open(raw_b)
+    assert await reply_b.chunks.__anext__() == _delta("a")
+    await drain(await env.layer.open(body()))  # A ends; its tokens go to the store
+    feed_b.push(_delta("b" * 30))
+    with pytest.raises(OverLimit):  # the cache is fresh, but A's tokens are counted
+        await reply_b.chunks.__anext__()
+    await reply_b.aclose()
+
+
+async def test_usage_store_failure_mid_stream_cuts_with_usage_unavailable(tmp_path: Path) -> None:
+    env = Env(tmp_path, config(a_concurrency=1, limits={"daily_tokens": 10_000}))
+    feed = Feed(_delta("a"), end=False, headers=SSE)
+    env.a.feeds.append(feed)
+    reply = await env.layer.open(body(stream=True))
+    assert await reply.chunks.__anext__() == _delta("a")
+    lock = env.state / "usage.json.lock"
+    os.chmod(lock, 0)
+    try:
+        env.mono.now += 1
+        feed.push(_delta("b"))
+        with pytest.raises(UsageUnavailable):
+            await reply.chunks.__anext__()
+        assert feed.closed == 1
+    finally:
+        os.chmod(lock, 0o600)
+    await reply.aclose()
+    await drain(await env.layer.open(body()))  # the slot was released
+
+
+def _http_layer(tmp_path: Path, reply_json: dict[str, Any]) -> Upstreams:
+    import httpx
+
+    from lite_aicli.upstreams.http import HttpUpstream
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        content = json.dumps(reply_json).encode()
+        headers = {"content-type": "application/json"}
+        return httpx.Response(200, headers=headers, stream=httpx.ByteStream(content))
+
+    def build(c: UpstreamConfig) -> Upstream:
+        assert not isinstance(c, CliUpstreamConfig)
+        return HttpUpstream(c, transport=httpx.MockTransport(handler))
+
+    return Upstreams(config(), state_dir=tmp_path / "s", clock=Clock(at(29)), build=build)
+
+
+@pytest.mark.parametrize(("reported", "trusted"), [(0, False), (5, True)])
+async def test_http_upstream_reporting_zero_counts_the_estimate(
+    tmp_path: Path, reported: int, trusted: bool
+) -> None:
+    answer = {
+        "choices": [{"message": {"content": "z" * 3000}}],
+        "usage": {"total_tokens": reported},
+    }
+    layer = _http_layer(tmp_path, answer)
+    assert all(not u.trust_reported_usage for u in layer.upstreams)
+    raw = body()
+    try:
+        reply = await layer.open(raw)
+        wire = b"".join(await drain(reply))
+    finally:
+        await layer.aclose()
+    expected = reported if trusted else estimate_tokens(len(raw) + len(wire))
+    assert UsageStore(tmp_path / "s", Clock(at(29))).today().tokens == expected
+    [line] = read_tail(tmp_path / "s", 10)
+    assert (line.tokens, line.tokens_estimated) == (expected, not trusted)
+
+
+async def test_cli_upstream_reporting_zero_counts_zero(tmp_path: Path) -> None:
+    from claude_agent_sdk import TextBlock
+
+    from tests.fakes import assistant, result
+
+    fq = FakeQuery(
+        [
+            init_message("none"),
+            assistant(TextBlock("z" * 3000)),
+            result(usage={"input_tokens": 0, "output_tokens": 0}),
+        ]
+    )
+    cfg = parse({"upstreams": {"sub": {"kind": "cli", "driver": "claude", "models": ["m"]}}})
+
+    def build(c: UpstreamConfig) -> Upstream:
+        assert isinstance(c, CliUpstreamConfig)
+        runner = ClaudeRunner(query=fq, transport_factory=RecordingTransport)
+        return CliUpstream(c, driver=ClaudeDriver(runner))
+
+    layer = Upstreams(cfg, state_dir=tmp_path / "s", clock=Clock(at(29)), build=build)
+    assert all(u.trust_reported_usage for u in layer.upstreams)
+    raw = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    reply = await layer.open(raw)
+    assert b'"total_tokens":0' in b"".join(await drain(reply))
+    await layer.aclose()
+    assert UsageStore(tmp_path / "s", Clock(at(29))).today().tokens == 0

@@ -1,7 +1,8 @@
 """Daily usage counters kept in the state directory (standard library only).
 
 The file holds one entry per local day (the last 31). Every `add` is a read-modify-write under an
-exclusive `flock` on a sibling lock file, so several processes and several store instances agree.
+exclusive `flock` on a sibling lock file, so several processes and several store instances agree;
+`today` reads under a shared one, so readers never wait behind each other.
 """
 
 from __future__ import annotations
@@ -81,41 +82,64 @@ class UsageStore:
         date = self._clock().date().isoformat()
         if not self._path.exists():
             return DayUsage(date, 0, 0)
-        with self._locked():
-            days = self._load()
+        with self._locked(shared=True):
+            days = self._load(repair=False)
+        if days is None:  # unreadable: moving it aside is a write, so it needs the exclusive lock
+            with self._locked():
+                days = self._read()
         return DayUsage(date, *days.get(date, (0, 0)))
 
     def add(self, *, requests: int = 0, tokens: int = 0) -> DayUsage:
-        for name, value in (("requests", requests), ("tokens", tokens)):
-            if type(value) is not int or value < 0:
-                raise ValueError(f"{name} must be a non-negative int")
+        _check(requests=requests, tokens=tokens)
+        result = self._add(requests, tokens, None)
+        assert result is not None
+        return result
+
+    def add_if_below(self, *, requests: int, limit: int) -> DayUsage | None:
+        """Add `requests` unless the day's count would pass `limit`, checked under one lock.
+
+        Returns None (and adds nothing) when the limit is reached.
+        """
+        _check(requests=requests, limit=limit)
+        return self._add(requests, 0, limit)
+
+    def _add(self, requests: int, tokens: int, limit: int | None) -> DayUsage | None:
         date = self._clock().date().isoformat()
         with self._locked():
-            days = self._load()
+            days = self._read()
             r, t = days.get(date, (0, 0))
+            if limit is not None and r + requests > limit:
+                return None
             days[date] = (r + requests, t + tokens)
             for old in sorted(days)[:-_KEEP_DAYS]:
                 del days[old]
             self._save(days)
         return DayUsage(date, *days[date])
 
-    def _locked(self) -> _FileLock:
+    def _locked(self, *, shared: bool = False) -> _FileLock:
         ensure_private_dir(self._dir)
-        return _FileLock(self._lock_path)
+        return _FileLock(self._lock_path, shared=shared)
 
-    def _load(self) -> dict[str, tuple[int, int]]:
+    def _read(self) -> dict[str, tuple[int, int]]:
+        """Load under the exclusive lock; an unreadable file is moved aside and counts as empty."""
+        days = self._load(repair=True)
+        assert days is not None
+        return days
+
+    def _load(self, *, repair: bool) -> dict[str, tuple[int, int]] | None:
+        """The days in the file; for an unreadable file, None unless `repair` moves it aside."""
         try:
             text = self._path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
         except UnicodeDecodeError:
-            return self._set_aside()
+            return self._set_aside() if repair else None
         if not text.strip():
             return {}
         try:
             return _parse(text)
         except _Corrupt:
-            return self._set_aside()
+            return self._set_aside() if repair else None
 
     def _set_aside(self) -> dict[str, tuple[int, int]]:
         stamp = self._clock().strftime("%Y%m%dT%H%M%S%f")
@@ -154,16 +178,23 @@ class UsageStore:
             os.close(dir_fd)
 
 
+def _check(**values: object) -> None:
+    for name, value in values.items():
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a non-negative int")
+
+
 class _FileLock:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, shared: bool = False) -> None:
         self._path = path
+        self._op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         self._fd = -1
 
     def __enter__(self) -> None:
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             os.fchmod(fd, 0o600)  # the umask may have narrowed the creation mode
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, self._op)
         except BaseException:
             os.close(fd)
             raise

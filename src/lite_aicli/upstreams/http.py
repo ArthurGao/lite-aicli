@@ -50,6 +50,7 @@ class HttpUpstream:
         self.models = config.models
         self.features = config.features
         self.max_concurrency = config.max_concurrency
+        self.trust_reported_usage = False  # some local servers report 0 when they do not count
         self._config = config
         parts = url_parts(config.base_url, "base_url")
         self._scheme = parts.scheme

@@ -73,6 +73,7 @@ class CliUpstream:
         self.name = config.name
         self.models = config.models
         self.max_concurrency = config.max_concurrency
+        self.trust_reported_usage = True  # the driver reports the CLI's own count
         self._driver = driver if driver is not None else _build_claude_driver(config)
         self.features = self._driver.features
 

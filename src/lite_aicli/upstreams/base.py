@@ -40,6 +40,9 @@ class Upstream(Protocol):
     models: tuple[str, ...]
     features: frozenset[str]
     max_concurrency: int
+    # True: a reported `usage.total_tokens` is the cost, even 0. False: a reported 0 means the
+    # upstream does not count, and the layer's estimate is used instead.
+    trust_reported_usage: bool
 
     async def open(self, body: bytes, parsed: Mapping[str, Any]) -> UpstreamReply: ...
 

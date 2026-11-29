@@ -237,3 +237,70 @@ def test_modes_hold_under_a_strict_umask(tmp_path: Path) -> None:
     finally:
         os.umask(old)
     assert stat.S_IMODE((tmp_path / "s" / "usage.json.lock").stat().st_mode) == 0o600
+
+
+def test_add_if_below_adds_until_the_limit(tmp_path: Path) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.add_if_below(requests=1, limit=2) == DayUsage("2026-11-29", 1, 0)
+    assert store.add_if_below(requests=1, limit=2) == DayUsage("2026-11-29", 2, 0)
+    assert store.add_if_below(requests=1, limit=2) is None
+    assert store.add_if_below(requests=2, limit=3) is None  # 2 + 2 would pass the limit
+    assert store.today() == DayUsage("2026-11-29", 2, 0)
+
+
+@pytest.mark.parametrize(("requests", "limit"), [(-1, 5), (1, -1), (True, 5), (1, 2.0)])
+def test_add_if_below_rejects_bad_arguments(
+    tmp_path: Path, requests: object, limit: object
+) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    with pytest.raises(ValueError):
+        store.add_if_below(requests=requests, limit=limit)  # type: ignore[arg-type]
+    assert not (tmp_path / "usage.json").exists()
+
+
+def test_two_stores_racing_add_if_below_never_pass_the_limit(tmp_path: Path) -> None:
+    stores = [UsageStore(tmp_path, Clock(at(29))) for _ in range(2)]
+    accepted: list[DayUsage] = []
+    errors: list[BaseException] = []
+
+    def work(store: UsageStore) -> None:
+        try:
+            for _ in range(30):
+                got = store.add_if_below(requests=1, limit=50)
+                if got is not None:
+                    accepted.append(got)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(s,)) for s in stores for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(accepted) == 50
+    assert sorted(d.requests for d in accepted) == list(range(1, 51))
+    assert stores[1].today() == DayUsage("2026-11-29", 50, 0)
+
+
+def test_today_takes_a_shared_lock_so_readers_do_not_wait_on_readers(tmp_path: Path) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.add(requests=1, tokens=2)
+    fd = os.open(tmp_path / "usage.json.lock", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)  # another reader holds it
+        result: list[DayUsage] = []
+        reader = threading.Thread(target=lambda: result.append(store.today()), daemon=True)
+        reader.start()
+        reader.join(2)
+        assert result == [DayUsage("2026-11-29", 1, 2)]
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_a_corrupt_file_read_under_the_shared_lock_is_still_moved_aside(tmp_path: Path) -> None:
+    (tmp_path / "usage.json").write_text("{nope")
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.today() == DayUsage("2026-11-29", 0, 0)
+    assert len([p for p in tmp_path.iterdir() if p.name.startswith("usage.json.corrupt-")]) == 1
