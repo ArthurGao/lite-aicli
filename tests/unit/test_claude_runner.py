@@ -1129,3 +1129,39 @@ def test_a_tool_schema_reaches_the_model_unchanged_but_for_the_added_keys(
     assert built == expected
     assert "type" not in built["properties"]
     assert "required" not in built or built["required"] == parameters.get("required")
+
+
+# --- the defer hook and the CLI's own StructuredOutput tool -------------------------------------
+
+DEFER = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "defer"}}
+
+
+async def _hook_of(schema: dict[str, Any] | None) -> Any:
+    fq = FakeQuery([INIT, result(structured={"city": "x"} if schema is not None else None)])
+    await make(fq).run(PROMPT, "m", schema=schema, tools=[WEATHER])
+    (matcher,) = cast(dict[str, Any], fq.options.hooks)["PreToolUse"]
+    assert matcher.matcher is None  # installed for every tool whenever tools are offered
+    return matcher.hooks[0]
+
+
+def _pre_tool_use(name: str) -> dict[str, Any]:
+    # verified: claude-agent-sdk 0.2.174 - PreToolUseHookInput carries the name in `tool_name`
+    return {
+        "session_id": "s", "transcript_path": "t", "cwd": "c", "hook_event_name": "PreToolUse",
+        "tool_name": name, "tool_input": {}, "tool_use_id": "u",
+    }  # fmt: skip
+
+
+async def test_with_a_schema_the_hook_gives_no_decision_for_the_structured_output_tool() -> None:
+    hook = await _hook_of(SCHEMA)
+
+    assert await hook(_pre_tool_use("StructuredOutput"), "u", None) == {}
+    for name in ("mcp__client__get_weather", "get_weather", "Bash", "structuredoutput"):
+        assert await hook(_pre_tool_use(name), "u", None) == DEFER
+
+
+async def test_without_a_schema_the_hook_defers_the_structured_output_tool_too() -> None:
+    hook = await _hook_of(None)
+
+    for name in ("StructuredOutput", "mcp__client__get_weather"):
+        assert await hook(_pre_tool_use(name), "u", None) == DEFER

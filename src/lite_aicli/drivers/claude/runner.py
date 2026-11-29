@@ -16,8 +16,9 @@ CLI 2.1.310):
   key in use: the subscription sign-in) lets the run go on, and nothing (a text delta, an
   assistant message, a result) is passed on or accepted before that init message was read.
 - Host tools are offered as in-process SDK MCP tools (server "client", seen by the model as
-  `mcp__client__<name>`); a PreToolUse hook answers "defer" for every call, so the run stops
-  with stop_reason "tool_deferred" and nothing is executed (their handler raises). All tool_use
+  `mcp__client__<name>`); a PreToolUse hook answers "defer" for every call (but the CLI's own
+  StructuredOutput call when a schema was asked), so the run stops with stop_reason
+  "tool_deferred" and nothing is executed (their handler raises). All tool_use
   blocks of the turn arrive in the AssistantMessage, so calls are read from there.
 - With include_partial_messages the CLI also emits StreamEvent messages carrying the raw API
   stream events; text deltas are passed on as TextDelta.
@@ -53,7 +54,7 @@ from claude_agent_sdk import query as sdk_query
 
 # verified: claude-agent-sdk 0.2.174 (private module; SubprocessCLITransport(prompt, options))
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
-from claude_agent_sdk.types import HookContext, HookInput, SyncHookJSONOutput
+from claude_agent_sdk.types import HookCallback, HookContext, HookInput, SyncHookJSONOutput
 
 from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude.prompt import SdkPrompt
@@ -281,7 +282,11 @@ def _sdk_options(
             if tools
             else {}
         ),
-        hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[_defer])]} if tools else None,
+        hooks=(
+            {"PreToolUse": [HookMatcher(matcher=None, hooks=[_defer_hook(schema is not None)])]}
+            if tools
+            else None
+        ),
         strict_mcp_config=True,
         verbatim_prompts=True,
         cwd=cwd,
@@ -375,10 +380,25 @@ def _offered(spec: ToolSpec) -> SdkMcpTool[Any]:
     return tool(spec.name, spec.description, schema)(_never_run)
 
 
-async def _defer(
-    _input: HookInput, _tool_use_id: str | None, _context: HookContext
-) -> SyncHookJSONOutput:
-    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "defer"}}
+def _defer_hook(structured: bool) -> HookCallback:
+    """The PreToolUse hook: defers every tool call, so nothing runs and the run stops with it.
+
+    With a schema asked, the CLI answers through its own StructuredOutput tool: deferring that
+    would end the run without the structured value, so it gets no decision (an empty output, as
+    if there were no hook) and the CLI handles it as usual.
+    """
+
+    async def hook(
+        data: HookInput, _tool_use_id: str | None, _context: HookContext
+    ) -> SyncHookJSONOutput:
+        # verified: claude-agent-sdk 0.2.174 - PreToolUseHookInput.tool_name
+        if structured and data.get("tool_name") == STRUCTURED_OUTPUT_TOOL:
+            return {}
+        return {
+            "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "defer"}
+        }
+
+    return hook
 
 
 def _client_call(block: ToolUseBlock, offered: set[str]) -> ToolCall:

@@ -1,5 +1,10 @@
+import html
 from typing import Any
 
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from lite_aicli.drivers.claude import prompt as prompt_module
 from lite_aicli.drivers.claude.prompt import (
     REPLY_INSTRUCTION,
     TOOL_INSTRUCTION,
@@ -8,7 +13,9 @@ from lite_aicli.drivers.claude.prompt import (
     to_sdk_prompt,
     written_calls,
 )
-from lite_aicli.drivers.wire import ChatRequest, ToolCall, Turn
+from lite_aicli.drivers.wire import ChatRequest, ToolCall, ToolSpec, Turn
+
+WEATHER = ToolSpec("get_weather", "Weather.", {"type": "object", "properties": {}})
 
 
 def req(**overrides: Any) -> ChatRequest:
@@ -80,7 +87,7 @@ def test_system_prompt_is_the_request_system() -> None:
 
 
 def test_tool_history_uses_the_tool_instruction() -> None:
-    p = to_sdk_prompt(req(turns=_tool_history()))
+    p = to_sdk_prompt(req(turns=_tool_history(), tools=(WEATHER,)))
     assert (
         '<turn role="assistant">'
         '<tool_call id="c1" name="get_weather">{"city":"上海"}</tool_call></turn>\n'
@@ -107,7 +114,9 @@ def test_assistant_text_comes_before_its_tool_calls_in_order() -> None:
 
 
 def test_tool_turn_without_a_known_name_omits_the_name_attribute() -> None:
-    p = to_sdk_prompt(req(turns=(Turn("user", "q"), Turn("tool", "r", tool_call_id="c9"))))
+    p = to_sdk_prompt(
+        req(turns=(Turn("user", "q"), Turn("tool", "r", tool_call_id="c9")), tools=(WEATHER,))
+    )
     assert '<turn role="tool" tool_call_id="c9">r</turn>\n' in p.prompt
     assert "error=" not in p.prompt
     assert p.prompt.endswith(TOOL_INSTRUCTION)
@@ -166,7 +175,8 @@ def test_written_calls_reads_the_tag_and_the_json_after_it() -> None:
     text = (
         'Sure.\n<tool_call name="mcp__client__get_weather">{"city":"NYC"}</tool_call></parameter>'
     )
-    assert written_calls(text) == [WrittenCall(6, "mcp__client__get_weather", {"city": "NYC"})]
+    end = text.index("}") + 1
+    assert written_calls(text) == [WrittenCall(6, "mcp__client__get_weather", {"city": "NYC"}, end)]
 
 
 def test_written_calls_without_json_has_no_args_and_the_count_is_bounded() -> None:
@@ -178,3 +188,58 @@ def test_reading_written_calls_is_bounded_in_the_window_after_each_tag() -> None
     long_args = '<tool_call name="t">{"a": "' + "x" * 70_000 + '"}'
     assert written_calls(long_args)[0].args is None
     assert written_calls('<tool_call name="t">[1]')[0].args is None
+
+
+def test_the_end_of_an_escaped_call_is_its_position_in_the_original_text() -> None:
+    # Read unescaped first; the end is where the JSON object ends in the text as written.
+    head = '<tool_call name="f">  {"q":"a &lt; b &amp; c"}'
+    for tail in ("</tool_call>", " and some prose", ""):
+        (call,) = written_calls(head + tail)
+        assert (call.args, call.end) == ({"q": "a < b & c"}, len(head))
+
+
+def test_the_end_counts_an_entity_that_closes_the_object() -> None:
+    head = '<tool_call name="f">{"q":"x"&#125;'
+    (call,) = written_calls(head + "</tool_call>")
+    assert (call.args, call.end) == ({"q": "x"}, len(head))
+
+
+def test_a_call_whose_unescaped_text_is_not_json_is_read_as_written() -> None:
+    # Unescaped, "&quot;" closes the JSON string early, so the text as written is read.
+    head = '<tool_call name="f">{"q":"say &quot;hi"}'
+    (call,) = written_calls(head + " tail")
+    assert (call.args, call.end) == ({"q": "say &quot;hi"}, len(head))
+
+
+def test_a_call_without_json_ends_at_its_tag() -> None:
+    (call,) = written_calls('<tool_call name="f">not json')
+    assert (call.args, call.end) == (None, len('<tool_call name="f">'))
+
+
+def test_two_calls_each_end_where_their_json_ends() -> None:
+    first = '<tool_call name="f">{"a":1}'
+    second = '<tool_call name="g">{"b":"&lt;"}'
+    text = first + "</tool_call>\n" + second + "</tool_call>"
+    assert [(c.name, c.end) for c in written_calls(text)] == [
+        ("f", len(first)),
+        ("g", len(text) - len("</tool_call>")),
+    ]
+
+
+def test_an_empty_object_ends_past_its_brace() -> None:
+    (call,) = written_calls('<tool_call name="f">{}</tool_call>')
+    assert (call.args, call.end) == ({}, len('<tool_call name="f">{}'))
+
+
+@settings(max_examples=300)
+@given(st.lists(st.sampled_from([*"ab&;#x1<>{}\"' amplt", "&lt;", "&amp;", "&#125;"])).map("".join))
+def test_the_mapped_unescape_is_html_unescape(text: str) -> None:
+    unescaped, ends = prompt_module._unescape_mapped(text)
+    assert unescaped == html.unescape(text)
+    assert len(ends) == len(unescaped)
+    assert ends == sorted(ends)
+    assert all(0 < e <= len(text) for e in ends)
+    # every prefix of the text up to a recorded end unescapes to the matching prefix
+    for i, end in enumerate(ends):
+        if i + 1 == len(ends) or ends[i + 1] != end:
+            assert html.unescape(text[:end]) == unescaped[: i + 1]

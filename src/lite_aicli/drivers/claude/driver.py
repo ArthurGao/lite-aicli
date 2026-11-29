@@ -6,11 +6,13 @@ parse -> prompt -> one SDK run -> reply. Written calls (a model that writes the 
 """
 
 import contextlib
+import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
+from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude.prompt import to_sdk_prompt, written_calls
 from lite_aicli.drivers.claude.runner import ClaudeRunner, RunResult, TextDelta, host_tool_name
 from lite_aicli.drivers.wire import (
@@ -50,19 +52,30 @@ def openai_usage(raw: Mapping[str, Any]) -> dict[str, int]:
     }
 
 
+# What may follow a written call's JSON object, before the next call or the end of the reply:
+# whitespace and closing tags (`</tool_call>`, `</parameter>`, `</invoke>`, ...).
+_CLOSING = re.compile(r"(?:\s|</[A-Za-z_][\w:.-]*\s*>)*")
+
+
 def read_back_written_calls(
     text: str, offered: Sequence[ToolSpec], new_id: Callable[[], str]
 ) -> tuple[str, tuple[ToolCall, ...]]:
-    """(content, calls) when `text` writes calls to offered tools only, else (text, ())."""
+    """(content, calls) when `text` ends with calls to offered tools only, else (text, ()).
+
+    Text before the first call is kept as content. After each call only whitespace and closing
+    tags may follow: markup that is quoted or declined in prose stays text.
+    """
     names = {t.name for t in offered}
     written = written_calls(text)
     if not written:
         return text, ()
     calls: list[ToolCall] = []
-    for call in written:
+    for call, after in zip(written, [*(w.start for w in written[1:]), len(text)], strict=True):
         name = host_tool_name(call.name, names)
         if name is None or call.args is None:
             return text, ()  # one bad tag keeps the whole reply as text
+        if after < call.end or not _CLOSING.fullmatch(text, call.end, after):
+            return text, ()  # something other than closing tags follows the call
         calls.append(ToolCall(f"call_{new_id()}", name, call.args))
     return text[: written[0].start].strip(), tuple(calls)
 
@@ -102,18 +115,30 @@ class ClaudeDriver:
         )
 
     def _reply(self, parsed: ChatRequest, run: RunResult) -> tuple[str, tuple[ToolCall, ...], str]:
-        """(content, calls, finish reason) of a finished run; shared by complete and stream."""
+        """(content, calls, finish reason) of a finished run; shared by complete and stream.
+
+        The finish reason is "tool_calls" exactly when the reply carries calls.
+        """
         if run.structured is not None:
             text = compact_json(run.structured)
         else:
             text = run.text
         calls = run.tool_calls
-        finish = FINISH_REASONS.get(run.stop_reason or "", "stop")
         if not calls and run.structured is None and parsed.tools:
             text, calls = read_back_written_calls(text, parsed.tools, self._new_id)
-            if calls:
-                finish = "tool_calls"
-        return text, calls, finish
+        if calls:
+            return text, calls, "tool_calls"
+        if run.stop_reason == "tool_deferred":
+            if run.structured is None:
+                # The run stopped for a call that is not a host call (the hook defers every
+                # other tool): there is no reply to give. A fixed message, no model text.
+                raise DriverError(
+                    502,
+                    "liteaicli_upstream_error",
+                    "the run stopped for a tool call that is not one of the host's tools",
+                )
+            return text, calls, "stop"
+        return text, calls, FINISH_REASONS.get(run.stop_reason or "", "stop")
 
     async def stream(self, request: Mapping[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
         """Chunks of one reply: incremental for plain text, buffered with tools or a schema.

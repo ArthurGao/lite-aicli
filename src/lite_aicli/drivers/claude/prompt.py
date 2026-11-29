@@ -77,6 +77,7 @@ class WrittenCall:
     start: int  # where the markup begins in the text
     name: str  # as written (the model may add the MCP prefix)
     args: dict[str, Any] | None  # None when no JSON object follows the tag
+    end: int  # just past the JSON object in the text (just past the tag when there is none)
 
 
 def written_calls(text: str) -> list[WrittenCall]:
@@ -84,24 +85,51 @@ def written_calls(text: str) -> list[WrittenCall]:
 
     A model sometimes imitates the transcript in its reply instead of calling a tool, possibly
     closing it with stray tags, so only the opening tag and the JSON object after it are read;
-    whatever closes it is ignored.
+    `end` lets the caller see what follows each call.
     """
-    tags = islice(_WRITTEN_CALL.finditer(text), _MAX_WRITTEN_CALLS)
-    return [
-        WrittenCall(
-            m.start(), m.group(1), _json_object(text[m.end() : m.end() + _MAX_ARGS_CHARS].lstrip())
-        )
-        for m in tags
-    ]
+    calls: list[WrittenCall] = []
+    for m in islice(_WRITTEN_CALL.finditer(text), _MAX_WRITTEN_CALLS):
+        window = text[m.end() : m.end() + _MAX_ARGS_CHARS]
+        body = window.lstrip()
+        at = m.end() + len(window) - len(body)  # where `body` starts in the text
+        args, used = _json_object(body)
+        end = at + used if args is not None else m.end()
+        calls.append(WrittenCall(m.start(), m.group(1), args, end))
+    return calls
 
 
-def _json_object(text: str) -> dict[str, Any] | None:
+def _json_object(text: str) -> tuple[dict[str, Any] | None, int]:
+    """(the JSON object `text` starts with, how many characters of `text` it took)."""
     # `_tool_call` escapes &, < and > in the arguments: read it unescaped first, as written second.
-    for candidate in (html.unescape(text), text):
+    unescaped, ends = _unescape_mapped(text)
+    for candidate, unescaped_first in ((unescaped, True), (text, False)):
         try:
-            value, _ = _DECODER.raw_decode(candidate)
+            value, used = _DECODER.raw_decode(candidate)
         except json.JSONDecodeError:
             continue
         if isinstance(value, dict):
-            return value
-    return None
+            return value, (ends[used - 1] if unescaped_first else used)
+    return None, 0
+
+
+# The character references html.unescape replaces (the pattern of CPython 3.12's html._charref).
+# Each one is unescaped on its own, which is what html.unescape does, so the reader knows where in
+# the original text every unescaped character came from.
+_CHARREF = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+
+
+def _unescape_mapped(text: str) -> tuple[str, list[int]]:
+    """html.unescape(text), and for each of its characters the index just past its source."""
+    out: list[str] = []
+    ends: list[int] = []
+    pos = 0
+    for m in _CHARREF.finditer(text):
+        out.append(text[pos : m.start()])
+        ends.extend(range(pos + 1, m.start() + 1))
+        piece = html.unescape(m.group(0))
+        out.append(piece)
+        ends.extend([m.end()] * len(piece))
+        pos = m.end()
+    out.append(text[pos:])
+    ends.extend(range(pos + 1, len(text) + 1))
+    return "".join(out), ends
