@@ -26,6 +26,7 @@ import re
 import secrets
 import stat
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -119,9 +120,13 @@ def _check_input(account: str, label: str) -> None:
 
 
 class _BaseStore:
-    """The store's rules over `_records` (read) and `_update` (read-modify-write)."""
+    """The store's rules over `_records` (read) and `_update` (read-modify-write).
+
+    Every public method holds the store's thread lock: the hub calls them from worker threads,
+    and the cache, `_seen` and the file must change one caller at a time."""
 
     def __init__(self, clock: Clock | None) -> None:
+        self._mutex = threading.Lock()
         self._clock = clock or _utcnow
         self._seen: dict[str, datetime] = {}  # last_seen kept in memory, newer than the file's
 
@@ -143,56 +148,63 @@ class _BaseStore:
         return TokenEntry(rec.id, rec.account, rec.label, rec.created, last)
 
     def lookup(self, token: str) -> TokenEntry | None:
-        if not isinstance(token, str) or _SHAPE.fullmatch(token) is None:
-            return None
-        digest = _digest(token)
-        rec = self._records().get(digest[:8])
-        if rec is None or not hmac.compare_digest(rec.sha256, digest):
-            return None
-        return self._entry(rec)
+        with self._mutex:
+            if not isinstance(token, str) or _SHAPE.fullmatch(token) is None:
+                return None
+            digest = _digest(token)
+            rec = self._records().get(digest[:8])
+            if rec is None or not hmac.compare_digest(rec.sha256, digest):
+                return None
+            return self._entry(rec)
 
     def add(self, account: str, label: str = "") -> str:
-        _check_input(account, label)
-        created = self._now()
-        while True:
-            token = _draw()
-            rec = _Record(_digest(token), account, label, created, None)
+        with self._mutex:
+            _check_input(account, label)
+            created = self._now()
+            while True:
+                token = _draw()
+                rec = _Record(_digest(token), account, label, created, None)
 
-            def insert(records: _Records, rec: _Record = rec) -> bool:
-                if rec.id in records:  # an id collision: draw another token
-                    return False
-                records[rec.id] = rec
-                return True
+                def insert(records: _Records, rec: _Record = rec) -> bool:
+                    if rec.id in records:  # an id collision: draw another token
+                        return False
+                    records[rec.id] = rec
+                    return True
 
-            if self._update(insert):
-                return token
+                if self._update(insert):
+                    return token
 
     def revoke(self, token_id: str) -> bool:
-        self._seen.pop(token_id, None)
-        return self._update(lambda records: records.pop(token_id, None) is not None)
+        with self._mutex:
+            self._seen.pop(token_id, None)
+            return self._update(lambda records: records.pop(token_id, None) is not None)
 
     def touch(self, token_id: str) -> None:
-        rec = self._records().get(token_id)
-        if rec is None:
-            return
-        now = self._now()
-        self._seen[token_id] = now
+        with self._mutex:
+            rec = self._records().get(token_id)
+            if rec is None:
+                return
+            now = self._now()
+            self._seen[token_id] = now
 
-        def due(r: _Record | None) -> bool:
-            return r is not None and (r.last_seen is None or now - r.last_seen >= TOUCH_INTERVAL)
+            def due(r: _Record | None) -> bool:
+                return r is not None and (
+                    r.last_seen is None or now - r.last_seen >= TOUCH_INTERVAL
+                )
 
-        def stamp(records: _Records) -> bool:
-            r = records.get(token_id)
-            if r is None or not due(r):
-                return False
-            records[token_id] = replace(r, last_seen=now)
-            return True
+            def stamp(records: _Records) -> bool:
+                r = records.get(token_id)
+                if r is None or not due(r):
+                    return False
+                records[token_id] = replace(r, last_seen=now)
+                return True
 
-        if due(rec):
-            self._update(stamp)
+            if due(rec):
+                self._update(stamp)
 
     def entries(self) -> list[TokenEntry]:
-        return [self._entry(rec) for rec in self._records().values()]
+        with self._mutex:
+            return [self._entry(rec) for rec in self._records().values()]
 
 
 class InMemoryTokenStore(_BaseStore):

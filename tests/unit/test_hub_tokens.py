@@ -590,3 +590,48 @@ def test_the_default_file_is_in_the_state_dir(
     result = runner.invoke(cli.app, ["hub", "token", "create", "--account", "default"])
     assert result.exit_code == 0, result.output
     assert FileTokenStore(state / "hub-tokens.json").lookup(result.stdout.strip()) is not None
+
+
+def test_concurrent_lookups_from_threads_never_read_the_file_at_the_same_time(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hub looks tokens up in worker threads: one store's cache and file access are
+    serialised, and every thread gets the right entry."""
+    writer = FileTokenStore(path)
+    alice = writer.add("alice", "laptop")
+    bob = writer.add("bob", "desktop")
+    store = FileTokenStore(path)
+    real_read = FileTokenStore._read
+    inside = 0
+    most = 0
+    guard = threading.Lock()
+
+    def slow_read(self: FileTokenStore) -> Any:
+        nonlocal inside, most
+        with guard:
+            inside += 1
+            most = max(most, inside)
+        threading.Event().wait(0.02)
+        try:
+            return real_read(self)
+        finally:
+            with guard:
+                inside -= 1
+
+    monkeypatch.setattr(FileTokenStore, "_read", slow_read)
+    start = threading.Barrier(8)
+    found: list[tuple[str, str | None]] = []
+
+    def look(token: str) -> None:
+        start.wait()
+        entry = store.lookup(token)
+        with guard:
+            found.append((token, None if entry is None else entry.account))
+
+    threads = [threading.Thread(target=look, args=(alice if n % 2 else bob,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert most == 1
+    assert sorted(found) == sorted([(alice, "alice")] * 4 + [(bob, "bob")] * 4)

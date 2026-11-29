@@ -180,3 +180,37 @@ def test_the_hub_imports_only_protocol_from_the_package() -> None:
     first, second = _run(code).splitlines()
     assert first == "[]"
     assert second == "[]"
+
+
+def test_the_hub_package_and_its_token_module_load_no_server() -> None:
+    code = (
+        "import lite_aicli.hub, lite_aicli.hub.tokens, sys;"
+        "print(sorted(m for m in sys.modules if m in "
+        "{'lite_aicli.hub.connect', 'lite_aicli.hub.registry'} or m.split('.')[0] in "
+        "{'starlette', 'uvicorn', 'anyio', 'websockets'}));"
+        "print(lite_aicli.hub.Registry.__module__, lite_aicli.hub.connect_route.__module__)"
+    )
+    first, second = _run(code).splitlines()
+    assert first == "[]"
+    assert second == "lite_aicli.hub.registry lite_aicli.hub.connect"
+
+
+def test_the_hub_endpoint_and_registry_import_no_driver_upstream_entrance_or_connector() -> None:
+    code = (
+        "import lite_aicli.hub.connect, lite_aicli.hub.registry, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.') and not "
+        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol'))));"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in {'claude_agent_sdk', 'httpx'}))"
+    )
+    first, second = _run(code).splitlines()
+    assert first == "[]"
+    assert second == "[]"
+
+
+def test_the_hub_registry_loads_no_server_library() -> None:
+    code = (
+        "import lite_aicli.hub.registry, sys;"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in "
+        "{'starlette', 'uvicorn', 'anyio', 'websockets'}))"
+    )
+    assert _run(code) == "[]"
