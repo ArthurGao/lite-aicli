@@ -65,3 +65,42 @@ def test_importing_the_cli_upstream_does_not_load_the_sdk_until_one_is_built() -
         "print('claude_agent_sdk' in sys.modules)"
     )
     assert _run(code).split() == ["False", "True"]
+
+
+def test_importing_the_package_loads_nothing_heavy_and_exposes_local_lazily() -> None:
+    code = (
+        "import lite_aicli, sys;"
+        "heavy = {'claude_agent_sdk', 'httpx', 'starlette', 'uvicorn', 'anyio'};"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in heavy), "
+        "'lite_aicli.local' in sys.modules);"
+        "print(lite_aicli.Local.__name__, lite_aicli.UpstreamError.__name__, "
+        "lite_aicli.BadRequest.__name__, lite_aicli.UpstreamLost.__name__);"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in "
+        "{'claude_agent_sdk', 'starlette', 'uvicorn'}))"
+    )
+    first, second, third = _run(code).splitlines()
+    assert first == "[] False"
+    assert second == "Local UpstreamError BadRequest UpstreamLost"
+    assert third == "[]"
+
+
+def test_from_import_local_works_and_unknown_names_raise() -> None:
+    code = (
+        "from lite_aicli import Local, AicliError;"
+        "import lite_aicli;"
+        "print(Local.__module__, AicliError.__module__);"
+        "\ntry:\n    lite_aicli.Nope\nexcept AttributeError as e:\n    print(e)"
+    )
+    first, second = _run(code).splitlines()
+    assert first == "lite_aicli.local.library lite_aicli.upstreams.errors"
+    assert second == "module 'lite_aicli' has no attribute 'Nope'"
+
+
+def test_local_may_import_upstreams_only() -> None:
+    code = (
+        "import lite_aicli.local.library, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith(('lite_aicli.connector', "
+        "'lite_aicli.hub', 'lite_aicli.drivers')) or m.split('.')[0] in "
+        "{'claude_agent_sdk', 'starlette', 'uvicorn'}))"
+    )
+    assert _run(code) == "[]"
