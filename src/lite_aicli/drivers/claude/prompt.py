@@ -87,51 +87,49 @@ def written_calls(text: str) -> list[WrittenCall]:
 
     A model sometimes imitates the transcript in its reply instead of calling a tool, possibly
     closing it with stray tags, so only the opening tag and the JSON object after it are read;
-    `end` lets the caller see what follows each call.
+    `end` lets the caller see what follows each call (`only_closing_tags`).
+
+    The JSON is parsed from the text as written, so `end` is exact, and then its strings are
+    unescaped: `_tool_call` escapes arguments with html.escape(quote=False), which touches only
+    &, < and >, never a JSON syntax character, so escaped arguments are valid JSON of the same
+    shape. An entity is never JSON syntax here.
     """
     calls: list[WrittenCall] = []
     for m in islice(_WRITTEN_CALL.finditer(text), _MAX_WRITTEN_CALLS):
         window = text[m.end() : m.end() + _MAX_ARGS_CHARS]
-        body = window.lstrip()
+        body = window.lstrip(ASCII_WHITESPACE)
         at = m.end() + len(window) - len(body)  # where `body` starts in the text
-        args, used = _json_object(body)
-        end = at + used if args is not None else m.end()
+        args, end = None, m.end()
+        try:
+            value, used = _DECODER.raw_decode(body)
+            if isinstance(value, dict):
+                args, end = _unescaped(value), at + used
+        except (json.JSONDecodeError, RecursionError):  # deep nesting raises RecursionError
+            pass
         calls.append(WrittenCall(m.start(), m.group(1), args, end))
     return calls
 
 
-def _json_object(text: str) -> tuple[dict[str, Any] | None, int]:
-    """(the JSON object `text` starts with, how many characters of `text` it took)."""
-    # `_tool_call` escapes &, < and > in the arguments: read it unescaped first, as written second.
-    unescaped, ends = _unescape_mapped(text)
-    for candidate, unescaped_first in ((unescaped, True), (text, False)):
-        try:
-            value, used = _DECODER.raw_decode(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            return value, (ends[used - 1] if unescaped_first else used)
-    return None, 0
+def _unescaped(value: Any) -> Any:
+    """`value` with every string in it, dict keys included, HTML-unescaped."""
+    if isinstance(value, str):
+        return html.unescape(value)
+    if isinstance(value, list):
+        return [_unescaped(v) for v in value]
+    if isinstance(value, dict):
+        return {html.unescape(k): _unescaped(v) for k, v in value.items()}
+    return value
 
 
-# The character references html.unescape replaces (the pattern of CPython 3.12's html._charref).
-# Each one is unescaped on its own, which is what html.unescape does, so the reader knows where in
-# the original text every unescaped character came from.
-_CHARREF = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+# What counts as whitespace around written calls: ASCII only, so a non-breaking or other Unicode
+# space is text (and prose after a call keeps the reply as text). The one definition, used both
+# before a call's JSON and in `only_closing_tags`.
+ASCII_WHITESPACE = " \t\r\n"
+_SPACE = "[ \t\r\n]"
+# Whitespace and closing tags (`</tool_call>`, `</parameter>`, `</invoke>`, ...).
+_CLOSING = re.compile(rf"(?:{_SPACE}|</[A-Za-z_][A-Za-z0-9_:.-]*{_SPACE}*>)*")
 
 
-def _unescape_mapped(text: str) -> tuple[str, list[int]]:
-    """html.unescape(text), and for each of its characters the index just past its source."""
-    out: list[str] = []
-    ends: list[int] = []
-    pos = 0
-    for m in _CHARREF.finditer(text):
-        out.append(text[pos : m.start()])
-        ends.extend(range(pos + 1, m.start() + 1))
-        piece = html.unescape(m.group(0))
-        out.append(piece)
-        ends.extend([m.end()] * len(piece))
-        pos = m.end()
-    out.append(text[pos:])
-    ends.extend(range(pos + 1, len(text) + 1))
-    return "".join(out), ends
+def only_closing_tags(text: str, start: int, end: int | None = None) -> bool:
+    """Whether text[start:end] is nothing but ASCII whitespace and closing tags."""
+    return _CLOSING.fullmatch(text, start, len(text) if end is None else end) is not None

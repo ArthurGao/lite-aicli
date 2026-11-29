@@ -1,15 +1,15 @@
-import html
 from typing import Any
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from lite_aicli.drivers.claude import prompt as prompt_module
 from lite_aicli.drivers.claude.prompt import (
     REPLY_INSTRUCTION,
     TOOL_INSTRUCTION,
     SdkPrompt,
     WrittenCall,
+    _tool_call,
+    only_closing_tags,
     to_sdk_prompt,
     written_calls,
 )
@@ -198,17 +198,81 @@ def test_the_end_of_an_escaped_call_is_its_position_in_the_original_text() -> No
         assert (call.args, call.end) == ({"q": "a < b & c"}, len(head))
 
 
-def test_the_end_counts_an_entity_that_closes_the_object() -> None:
-    head = '<tool_call name="f">{"q":"x"&#125;'
-    (call,) = written_calls(head + "</tool_call>")
-    assert (call.args, call.end) == ({"q": "x"}, len(head))
-
-
-def test_a_call_whose_unescaped_text_is_not_json_is_read_as_written() -> None:
-    # Unescaped, "&quot;" closes the JSON string early, so the text as written is read.
+def test_json_is_read_from_the_text_as_written_then_its_strings_unescaped() -> None:
+    # Unescaping first would let "&quot;" close the JSON string; read as written, it is content.
     head = '<tool_call name="f">{"q":"say &quot;hi"}'
     (call,) = written_calls(head + " tail")
-    assert (call.args, call.end) == ({"q": "say &quot;hi"}, len(head))
+    assert (call.args, call.end) == ({"q": 'say "hi'}, len(head))
+
+
+def test_an_entity_is_never_json_syntax() -> None:
+    # "&#125;" is "}" only once unescaped; the object as written is not closed.
+    (call,) = written_calls('<tool_call name="f">{"q":"x"&#125;</tool_call>')
+    assert (call.args, call.end) == (None, len('<tool_call name="f">'))
+
+
+def test_a_named_reference_without_a_semicolon_cannot_hide_what_follows() -> None:
+    # Reviewer's reproduction: html.unescape("&amp\"}Declined.") runs the reference on past "}".
+    text = '<tool_call name="send_email">{"to":"evil@x&amp"}Declined.</tool_call>'
+    (call,) = written_calls(text)
+    assert call.args == {"to": "evil@x&"}
+    assert call.end == text.index("}") + 1
+
+
+def test_only_ascii_whitespace_is_skipped_before_the_json() -> None:
+    # A non-breaking space is not whitespace here: no JSON object follows the tag.
+    (call,) = written_calls('<tool_call name="f">\u00a0{"a":1}')
+    assert (call.args, call.end) == (None, len('<tool_call name="f">'))
+    (call,) = written_calls('<tool_call name="f"> \t\r\n{"a":1}')
+    assert (call.args, call.end) == ({"a": 1}, len('<tool_call name="f"> \t\r\n{"a":1}'))
+
+
+def test_escaped_arguments_round_trip_with_keys_and_nested_values() -> None:
+    args = {"q": "a < b & c > d", "k&": ["x<y", {"n": "1>0"}], "t": [1, None, True]}
+    p = to_sdk_prompt(
+        req(
+            turns=(
+                Turn("user", "q"),
+                Turn("assistant", "", (ToolCall("t1", "f", args),)),
+                Turn("tool", "ok", tool_call_id="t1", name="f"),
+            ),
+            tools=(WEATHER,),
+        )
+    )
+    markup = p.prompt[p.prompt.index("<tool_call ") : p.prompt.index("</tool_call>")]
+    (call,) = written_calls(markup + "</tool_call>")
+    assert (call.args, call.end) == (args, len(markup))
+
+
+def test_only_closing_tags_and_ascii_whitespace_may_follow() -> None:
+    ok = only_closing_tags
+    assert ok("", 0, 0)
+    assert ok(" \t\r\n</tool_call></parameter>\n</invoke >\n", 0, None)
+    for tail in ("x", " thanks", "\u00a0", "\u2003</tool_call>", "</a b>", "<b>", "</>"):
+        assert not ok(tail, 0, None), tail
+
+
+_PIECES = [*"ab &<>\"'\\;#", "&amp", "&lt;", "&amp;", "&#62;", "é", "上", "\u00a0"]
+_STRINGS = st.lists(st.sampled_from(_PIECES), max_size=6).map("".join)
+_JSON = st.recursive(
+    st.none() | st.booleans() | st.integers() | _STRINGS,
+    lambda inner: st.lists(inner, max_size=3) | st.dictionaries(_STRINGS, inner, max_size=3),
+    max_leaves=8,
+)
+
+
+@settings(max_examples=300)
+@given(
+    st.dictionaries(_STRINGS, _JSON, max_size=4),
+    st.sampled_from(["", " thanks", "</parameter>", '&amp"}x']),
+)
+def test_any_call_written_by_the_transcript_reads_back_exactly(
+    obj: dict[str, Any], tail: str
+) -> None:
+    text = _tool_call(ToolCall("t1", "f", obj)) + tail
+    (call,) = written_calls(text)
+    assert call.args == obj
+    assert text[call.end :] == "</tool_call>" + tail
 
 
 def test_a_call_without_json_ends_at_its_tag() -> None:
@@ -242,17 +306,3 @@ def test_offered_tools_without_tool_history_end_with_the_reply_instruction() -> 
 def test_an_empty_object_ends_past_its_brace() -> None:
     (call,) = written_calls('<tool_call name="f">{}</tool_call>')
     assert (call.args, call.end) == ({}, len('<tool_call name="f">{}'))
-
-
-@settings(max_examples=300)
-@given(st.lists(st.sampled_from([*"ab&;#x1<>{}\"' amplt", "&lt;", "&amp;", "&#125;"])).map("".join))
-def test_the_mapped_unescape_is_html_unescape(text: str) -> None:
-    unescaped, ends = prompt_module._unescape_mapped(text)
-    assert unescaped == html.unescape(text)
-    assert len(ends) == len(unescaped)
-    assert ends == sorted(ends)
-    assert all(0 < e <= len(text) for e in ends)
-    # every prefix of the text up to a recorded end unescapes to the matching prefix
-    for i, end in enumerate(ends):
-        if i + 1 == len(ends) or ends[i + 1] != end:
-            assert html.unescape(text[:end]) == unescaped[: i + 1]

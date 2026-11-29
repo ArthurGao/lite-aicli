@@ -6,14 +6,13 @@ parse -> prompt -> one SDK run -> reply. Written calls (a model that writes the 
 """
 
 import contextlib
-import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
 from lite_aicli.drivers.base import DriverError
-from lite_aicli.drivers.claude.prompt import to_sdk_prompt, written_calls
+from lite_aicli.drivers.claude.prompt import only_closing_tags, to_sdk_prompt, written_calls
 from lite_aicli.drivers.claude.runner import ClaudeRunner, RunResult, TextDelta, host_tool_name
 from lite_aicli.drivers.wire import (
     ChatRequest,
@@ -65,11 +64,6 @@ def _count(value: object) -> int:
     return max(value, 0)
 
 
-# What may follow a written call's JSON object, before the next call or the end of the reply:
-# whitespace and closing tags (`</tool_call>`, `</parameter>`, `</invoke>`, ...).
-_CLOSING = re.compile(r"(?:\s|</[A-Za-z_][\w:.-]*\s*>)*")
-
-
 def read_back_written_calls(
     text: str, offered: Sequence[ToolSpec], new_id: Callable[[], str]
 ) -> tuple[str, tuple[ToolCall, ...]]:
@@ -87,7 +81,7 @@ def read_back_written_calls(
         name = host_tool_name(call.name, names)
         if name is None or call.args is None:
             return text, ()  # one bad tag keeps the whole reply as text
-        if after < call.end or not _CLOSING.fullmatch(text, call.end, after):
+        if after < call.end or not only_closing_tags(text, call.end, after):
             return text, ()  # something other than closing tags follows the call
         calls.append(ToolCall(f"call_{new_id()}", name, call.args))
     return text[: written[0].start].strip(), tuple(calls)
