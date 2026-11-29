@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 from lite_aicli.protocol.frames import (
@@ -98,9 +99,62 @@ def _size(text: str) -> int:
 
 # ---- decoding ---------------------------------------------------------------------------------
 
+_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
+_ERROR_TYPE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_CONNECTOR = re.compile(r"[0-9A-Za-z.+-]{1,32}")
+_ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+_UPSTREAM = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_UNKNOWN_T = re.compile(r"[a-z_]{1,32}")
+
+_FORBIDDEN_HEADERS: frozenset[str] = frozenset(
+    {
+        "transfer-encoding",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-connection",
+        "host",
+    }
+)
+_MAX_HEADERS = 64
+_MAX_HEADER_VALUE = 4096
+_MAX_HEADER_BYTES = 16 * 1024
+_MAX_MESSAGE = 2048
+_MAX_LABEL = 128
+_MAX_UPSTREAMS = 16
+_MAX_MODELS = 64
+_MAX_FEATURES = 8
+_KNOWN = frozenset(
+    {"hello", "welcome", "request", "head", "chunk", "end", "error", "cancel", "ping", "pong"}
+)
+_NEEDS_ID = frozenset({"request", "head", "chunk", "end", "cancel"})
+
+
+def _has_control(value: str, allow_tab: bool = False) -> bool:
+    return any((ord(c) < 0x20 and not (allow_tab and c == "\t")) or ord(c) == 0x7F for c in value)
+
+
+def _has_surrogate(root: Any) -> bool:
+    stack = [root]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
 
 def _valid_id(value: Any) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= MAX_ID
+    return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
 def _str(obj: dict[str, Any], key: str, fid: str | None) -> str:
@@ -110,34 +164,85 @@ def _str(obj: dict[str, Any], key: str, fid: str | None) -> str:
     return value
 
 
-def _int(obj: dict[str, Any], key: str, fid: str | None, minimum: int) -> int:
-    value = obj.get(key)
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ProtocolError(f"{key} must be an integer >= {minimum}", fid)
+def _matching(obj: dict[str, Any], key: str, pattern: re.Pattern[str], fid: str | None) -> str:
+    value = _str(obj, key, fid)
+    if pattern.fullmatch(value) is None:
+        raise ProtocolError(f"{key} is not in the allowed form", fid)
     return value
 
 
-def _strs(obj: dict[str, Any], key: str, fid: str | None) -> tuple[str, ...]:
+def _label_ok(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= _MAX_LABEL and not _has_control(value)
+
+
+def _label(obj: dict[str, Any], key: str, fid: str | None) -> str:
     value = obj.get(key)
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ProtocolError(f"{key} must be a list of strings", fid)
+    if not _label_ok(value):
+        raise ProtocolError(
+            f"{key} must be 1-{_MAX_LABEL} characters without control characters", fid
+        )
+    assert isinstance(value, str)
+    return value
+
+
+def _int(obj: dict[str, Any], key: str, fid: str | None, low: int, high: int) -> int:
+    value = obj.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ProtocolError(f"{key} must be an integer in {low}..{high}", fid)
+    return value
+
+
+def _labels(obj: dict[str, Any], key: str, fid: str | None, most: int) -> tuple[str, ...]:
+    value = obj.get(key)
+    if not isinstance(value, list) or len(value) > most or not all(_label_ok(v) for v in value):
+        raise ProtocolError(f"{key} must be a list of at most {most} labels", fid)
     return tuple(value)
 
 
 def _headers(obj: dict[str, Any], fid: str | None) -> Headers:
     value = obj.get("headers")
-    if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
-        raise ProtocolError("headers must be an object of strings", fid)
+    if not isinstance(value, dict) or len(value) > _MAX_HEADERS:
+        raise ProtocolError(f"headers must be an object of at most {_MAX_HEADERS} entries", fid)
+    seen: set[str] = set()
+    total = 0
+    for name, val in value.items():
+        if not isinstance(val, str):
+            raise ProtocolError("header values must be strings", fid)
+        if _TOKEN.fullmatch(name) is None:
+            raise ProtocolError("a header name is not a token", fid)
+        lower = name.lower()
+        if lower in _FORBIDDEN_HEADERS:
+            raise ProtocolError("a header name is not allowed", fid)
+        if lower in seen:
+            raise ProtocolError("duplicate header name", fid)
+        seen.add(lower)
+        if len(val) > _MAX_HEADER_VALUE or _has_control(val, allow_tab=True):
+            raise ProtocolError("a header value is too long or has control characters", fid)
+        total += len(name) + len(val)
+    if total > _MAX_HEADER_BYTES:
+        raise ProtocolError("headers are over 16 KiB", fid)
     return tuple(value.items())
 
 
 def _text_limited(obj: dict[str, Any], key: str, limit: int, fid: str | None) -> str:
     value = _str(obj, key, fid)
-    try:
-        if len(value.encode("utf-8")) > limit:
-            raise ProtocolError(f"{key} is over {limit} bytes", fid)
-    except UnicodeEncodeError:
-        raise ProtocolError(f"{key} is not valid UTF-8", fid) from None
+    if len(value.encode("utf-8")) > limit:  # surrogates were refused before this point
+        raise ProtocolError(f"{key} is over {limit} bytes", fid)
+    return value
+
+
+def _path(obj: dict[str, Any], fid: str | None) -> str:
+    value = _str(obj, "path", fid)
+    base = value.split("?", 1)[0]
+    if (
+        not (base == "/v1" or base.startswith("/v1/"))
+        or _has_control(value)
+        or "#" in value
+        or "\\" in value
+        or "//" in base
+        or ".." in base.split("/")
+    ):
+        raise ProtocolError("path is not an allowed /v1 path", fid)
     return value
 
 
@@ -145,11 +250,11 @@ def _info(raw: Any) -> UpstreamInfo:
     if not isinstance(raw, dict):
         raise ProtocolError("upstreams entries must be objects")
     return UpstreamInfo(
-        _str(raw, "name", None),
-        _str(raw, "kind", None),
-        _strs(raw, "models", None),
-        _strs(raw, "features", None),
-        _int(raw, "max_concurrency", None, 1),
+        _label(raw, "name", None),
+        _label(raw, "kind", None),
+        _labels(raw, "models", None, _MAX_MODELS),
+        _labels(raw, "features", None, _MAX_FEATURES),
+        _int(raw, "max_concurrency", None, 1, 1024),
     )
 
 
@@ -162,6 +267,8 @@ def _error_code(obj: dict[str, Any], fid: str | None) -> str:
 
 def decode(text: str) -> Frame | Unknown:
     """Parse one frame. Unknown types come back as `Unknown`; a broken known one raises."""
+    if not isinstance(text, str):
+        raise ProtocolError("frame must be text")
     if _size(text) > MAX_FRAME:
         raise ProtocolError(f"frame is over {MAX_FRAME} bytes")
     try:
@@ -170,75 +277,71 @@ def decode(text: str) -> Frame | Unknown:
         raise ProtocolError("frame is not strict JSON") from None
     if not isinstance(obj, dict):
         raise ProtocolError("frame must be a JSON object")
+    if _has_surrogate(obj):
+        raise ProtocolError("frame has a lone surrogate")
     t = obj.get("t")
     if not isinstance(t, str):
         raise ProtocolError("frame has no string type")
     raw_id = obj.get("id")
     fid = raw_id if _valid_id(raw_id) else None
-    needs_id = t in {"request", "head", "chunk", "end", "cancel"}
-    if t not in {
-        "hello",
-        "welcome",
-        "request",
-        "head",
-        "chunk",
-        "end",
-        "error",
-        "cancel",
-        "ping",
-        "pong",
-    }:
-        return Unknown(t, fid)
-    if needs_id and fid is None:
-        raise ProtocolError("id must be a non-empty string of at most 64 characters")
-    if t == "error" and "id" in obj and obj["id"] is not None and fid is None:
-        raise ProtocolError("id must be a non-empty string of at most 64 characters")
+    if t not in _KNOWN:
+        head = t[:32]
+        return Unknown(head if _UNKNOWN_T.fullmatch(head) else "?", fid)
+    if (t in _NEEDS_ID or (t == "error" and raw_id is not None)) and fid is None:
+        raise ProtocolError("id must match [A-Za-z0-9._-]{1,64}")
     if t == "hello":
         ups = obj.get("upstreams")
-        if not isinstance(ups, list):
-            raise ProtocolError("upstreams must be a list")
-        return Hello(_str(obj, "connector", None), tuple(_info(u) for u in ups))
+        if not isinstance(ups, list) or len(ups) > _MAX_UPSTREAMS:
+            raise ProtocolError(f"upstreams must be a list of at most {_MAX_UPSTREAMS}")
+        return Hello(_matching(obj, "connector", _CONNECTOR, None), tuple(_info(u) for u in ups))
     if t == "welcome":
         return Welcome(
-            _str(obj, "account", None), _str(obj, "hub", None), _int(obj, "ping_s", None, 1)
+            _matching(obj, "account", _ACCOUNT, None),
+            _str(obj, "hub", None),
+            _int(obj, "ping_s", None, 1, 3600),
         )
     if t == "ping":
         return Ping()
     if t == "pong":
         return Pong()
-    assert fid is not None or t == "error"
+    if t == "error":
+        return Error(
+            fid,
+            _error_code(obj, fid),
+            _int(obj, "status", fid, 400, 599),
+            _matching(obj, "type", _ERROR_TYPE, fid),
+            _text_limited_chars(obj, "message", fid),
+        )
+    assert fid is not None
     if t == "request":
-        assert fid is not None
         upstream = obj.get("upstream")
-        if upstream is not None and not isinstance(upstream, str):
-            raise ProtocolError("upstream must be a string or null", fid)
+        if upstream is not None:
+            upstream = _matching(obj, "upstream", _UPSTREAM, fid)
+        method = _str(obj, "method", fid)
+        if method not in ("GET", "POST"):
+            raise ProtocolError("method must be GET or POST", fid)
         return Request(
             fid,
             upstream,
-            _str(obj, "method", fid),
-            _str(obj, "path", fid),
+            method,
+            _path(obj, fid),
             _headers(obj, fid),
             _text_limited(obj, "body", MAX_BODY, fid),
         )
     if t == "head":
-        assert fid is not None
-        return Head(fid, _int(obj, "status", fid, 100), _headers(obj, fid))
+        return Head(fid, _int(obj, "status", fid, 100, 599), _headers(obj, fid))
     if t == "chunk":
-        assert fid is not None
         return Chunk(fid, _text_limited(obj, "data", MAX_CHUNK, fid))
     if t == "end":
-        assert fid is not None
         return End(fid)
-    if t == "cancel":
-        assert fid is not None
-        return Cancel(fid)
-    return Error(
-        fid,
-        _error_code(obj, fid),
-        _int(obj, "status", fid, 100),
-        _str(obj, "type", fid),
-        _str(obj, "message", fid),
-    )
+    return Cancel(fid)
+
+
+def _text_limited_chars(obj: dict[str, Any], key: str, fid: str | None) -> str:
+    value = _str(obj, key, fid)
+    if len(value) > _MAX_MESSAGE:
+        raise ProtocolError(f"{key} is over {_MAX_MESSAGE} characters", fid)
+    return value
 
 
 # ---- encoding ---------------------------------------------------------------------------------
