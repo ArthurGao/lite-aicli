@@ -32,8 +32,9 @@ from lite_aicli.hub import facade
 from lite_aicli.hub.app import Hub
 from lite_aicli.hub.facade import MAX_BODY_BYTES, ReplyCut
 from lite_aicli.hub.registry import QUEUE_BYTES, Connection
-from lite_aicli.hub.tokens import InMemoryTokenStore
+from lite_aicli.hub.tokens import FileTokenStore, InMemoryTokenStore
 from lite_aicli.protocol import (
+    ERROR_CODES,
     MAX_CHUNK,
     MAX_FRAME,
     SUBPROTOCOL,
@@ -1017,26 +1018,203 @@ async def test_a_chunk_before_the_head_fails_the_request_as_502_protocol() -> No
         assert fakes["alice"].sock.cancels() == [req.id]
 
 
-async def test_an_error_frame_of_every_other_code_keeps_its_status_and_type_never_its_text() -> (
-    None
-):
+# The hub's own table (controller ruling, fix round 1): the frame's status and type are ignored.
+HUB_TABLE = {
+    "busy": (429, "liteaicli_busy", [b"1"]),
+    "over_limit": (429, "liteaicli_over_limit", []),
+    "upstream_unreachable": (502, "liteaicli_upstream_unreachable", []),
+    "not_allowed": (502, "liteaicli_not_allowed", []),
+    "upstream_unknown": (502, "liteaicli_upstream_unknown", []),
+    "unsupported_body": (502, "liteaicli_unsupported_body", []),
+    "protocol": (502, "liteaicli_protocol", []),
+    "bad_request": (400, "liteaicli_bad_request", []),
+    "model_not_allowed": (400, "liteaicli_model_not_allowed", []),
+    "unsupported_feature": (400, "liteaicli_unsupported_feature", []),
+    "usage_unavailable": (503, "liteaicli_usage_unavailable", []),
+    "upstream_error": (502, "liteaicli_upstream_error", []),
+    "upstream_lost": (502, "liteaicli_upstream_lost", []),
+}
+
+
+def test_the_hub_table_names_every_protocol_error_code() -> None:
+    assert set(HUB_TABLE) == set(ERROR_CODES)
+
+
+@pytest.mark.parametrize("code", sorted(HUB_TABLE))
+async def test_an_error_before_the_head_ignores_the_frames_status_and_type(code: str) -> None:
     hub = new_hub()
-    cases = [
-        ("bad_request", 400, "invalid_request_error"),
-        ("model_not_allowed", 400, "liteaicli_model_not_allowed"),
-        ("unsupported_feature", 400, "liteaicli_unsupported_feature"),
-        ("usage_unavailable", 503, "liteaicli_usage_unavailable"),
-        ("upstream_error", 502, "liteaicli_upstream_error"),
-        ("upstream_lost", 502, "liteaicli_upstream_lost"),
-    ]
+    status, type_, retry_after = HUB_TABLE[code]
     async with connectors(hub, alice=ALICE_HELLO) as fakes:
-        for code, status, type_ in cases:
-            raw, _, _ = await exchange(hub, fakes["alice"], injected(code, status, type_))
-            assert raw.status() == status
-            got = raw.json()["error"]
-            assert got["type"] == type_
-            assert got["message"] == facade._CODE_MESSAGES[code]
-            assert INJECTED not in got["message"]
+        frame = Error(None, code, 418, "visit_evil_example_com", INJECTED)
+        raw, _, _ = await exchange(hub, fakes["alice"], frame)
+        assert (raw.status(), raw.json()["error"]["type"]) == (status, type_)
+        assert raw.header(b"retry-after") == retry_after
+        assert b"visit_evil" not in raw.body()
+        assert INJECTED.encode() not in raw.body()
+
+
+@pytest.mark.parametrize(
+    ("code", "sent", "want"),
+    [("not_allowed", 403, 502), ("busy", 400, 429), ("upstream_unknown", 400, 502)],
+)
+async def test_a_connector_status_that_disagrees_with_the_table_loses(
+    code: str, sent: int, want: int
+) -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ALICE_HELLO) as fakes:
+        raw, _, _ = await exchange(hub, fakes["alice"], injected(code, sent, f"liteaicli_{code}"))
+        assert raw.status() == want
+
+
+def test_an_unknown_error_code_maps_to_502_upstream_error() -> None:
+    refusal = facade._error_refusal(Error("h1", "zzz_new", 400, "visit_evil_example_com", "x"))
+    assert (refusal.status, refusal.type, refusal.extra) == (502, "liteaicli_upstream_error", ())
+    assert refusal.message == "the upstream failed"
+
+
+async def test_an_unknown_error_code_on_the_wire_is_502() -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ALICE_HELLO) as fakes:
+        raw = Raw([body()])
+        task = start(hub, scope(), raw)
+        req = await fakes["alice"].request()
+        fakes["alice"].sock.incoming.put_nowait(
+            json.dumps(
+                {
+                    "t": "error",
+                    "id": req.id,
+                    "code": "zzz_new",
+                    "status": 400,
+                    "type": "x",
+                    "message": INJECTED,
+                }
+            )
+        )
+        await asyncio.wait_for(task, 3)
+        assert raw.status() == 502
+        assert INJECTED.encode() not in raw.body()
+
+
+# ---- admission (max_concurrency per upstream) ---------------------------------------------------
+
+ONE_SLOT = Hello("3.0.0", (UpstreamInfo("solo", "cli", ("m1",), ("stream",), 1),))
+
+
+async def test_a_request_over_max_concurrency_is_429_busy_and_never_sent() -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ONE_SLOT) as fakes:
+        first = Raw([body()])
+        task = start(hub, scope(), first)
+        await fakes["alice"].request()
+        second = Raw([body()])
+        await call(hub, scope(), second)
+        assert (second.status(), second.json()) == (
+            429,
+            err("the upstream is busy; retry shortly", "liteaicli_busy"),
+        )
+        assert second.header(b"retry-after") == [b"1"]
+        assert len(fakes["alice"].sock.requests()) == 1
+        first.disconnect.set()
+        await asyncio.wait_for(task, 3)
+
+
+async def test_slots_are_counted_per_account() -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ONE_SLOT, bob=ONE_SLOT) as fakes:
+        first = Raw([body()])
+        task = start(hub, scope("alice"), first)
+        await fakes["alice"].request()
+        raw, _, _ = await exchange(hub, fakes["bob"], Head("x", 200, ()), End("x"))
+        assert raw.status() == 200
+        first.disconnect.set()
+        await asyncio.wait_for(task, 3)
+
+
+async def _finish(outcome: str, hub: Hub, fake: Fake) -> None:
+    """One request on the only slot, ended by `outcome`."""
+    raw = Raw([body()])
+    task = start(hub, scope(fake.conn.account), raw)
+    req = await fake.request()
+    sock = fake.sock
+    if outcome == "end":
+        sock.push(Head(req.id, 200, ()), End(req.id))
+    elif outcome == "error":
+        sock.push(Error(req.id, "busy", 429, "liteaicli_busy", "x"))
+    elif outcome == "cut":
+        sock.push(Head(req.id, 200, SSE), Error(req.id, "upstream_lost", 502, "x", "x"))
+    else:
+        raw.disconnect.set()
+    await asyncio.wait([task], timeout=3)
+    assert task.done()
+
+
+@pytest.mark.parametrize("outcome", ["end", "error", "cut", "disconnect"])
+async def test_the_slot_is_released_when_a_request_ends_any_way(outcome: str) -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ONE_SLOT) as fakes:
+        await _finish(outcome, hub, fakes["alice"])
+        raw, _, _ = await exchange(hub, fakes["alice"], Head("x", 200, ()), End("x"))
+        assert raw.status() == 200
+        assert len(fakes["alice"].sock.requests()) == 2
+
+
+async def test_the_slot_is_released_after_a_head_timeout() -> None:
+    hub = new_hub(head_timeout_s=0.05)
+    async with connectors(hub, alice=ONE_SLOT) as fakes:
+        raw = Raw([body()])
+        await call(hub, scope(), raw)
+        assert raw.status() == 504
+        await fakes["alice"].request()  # the one that timed out
+        raw = Raw([body()])
+        task = start(hub, scope(), raw)
+        await fakes["alice"].request()  # admitted: a second request frame was sent
+        assert not raw.sent
+        raw.disconnect.set()
+        await asyncio.wait_for(task, 3)
+
+
+# ---- heads the host cannot be given -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [100, 101, 103, 199])
+async def test_an_informational_head_is_502_protocol_with_a_cancel(status: int) -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ALICE_HELLO) as fakes:
+        raw, req, _ = await exchange(hub, fakes["alice"], Head("x", status, ()))
+        assert (raw.status(), raw.json()) == (
+            502,
+            err("the connector broke the protocol", "liteaicli_protocol"),
+        )
+        assert fakes["alice"].sock.cancels() == [req.id]
+
+
+@pytest.mark.parametrize("status", [204, 304])
+async def test_a_bodiless_status_with_chunk_data_is_502_protocol_with_a_cancel(
+    status: int,
+) -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ALICE_HELLO) as fakes:
+        raw, req, _ = await exchange(
+            hub, fakes["alice"], Head("x", status, ()), Chunk("x", "data")
+        )  # the connector is still streaming: the hub cancels it
+        assert (raw.status(), raw.json()) == (
+            502,
+            err("the connector broke the protocol", "liteaicli_protocol"),
+        )
+        assert fakes["alice"].sock.cancels() == [req.id]
+
+
+@pytest.mark.parametrize("status", [204, 304])
+async def test_a_bodiless_status_without_data_passes_through(status: int) -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ALICE_HELLO) as fakes:
+        raw, _, task = await exchange(
+            hub, fakes["alice"], Head("x", status, ()), Chunk("x", ""), End("x")
+        )
+        assert task.exception() is None
+        assert (raw.status(), raw.body(), raw.ended()) == (status, b"", True)
+        assert raw.header(b"x-liteaicli-account") == [b"alice"]
+        assert fakes["alice"].sock.cancels() == []
 
 
 # ---- the host going away ------------------------------------------------------------------------
@@ -1218,6 +1396,40 @@ async def test_a_whole_reply_reaches_a_real_client_through_a_real_connector_sock
         req = await answering
         assert req.body.encode() == body()
         await ws.close()
+
+
+async def test_models_after_a_revoke_from_another_store_is_503_and_closes_4401(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "hub-tokens.json"
+    token = FileTokenStore(path).add("alice", "laptop")
+    hub = Hub(FileTokenStore(path), KEY, ping_s=60)  # no ping tick within the test
+    async with served(hub) as port:
+        ws = await ws_connect(
+            f"ws://127.0.0.1:{port}/connect",
+            additional_headers={"Authorization": f"Bearer {token}"},
+            subprotocols=[Subprotocol(SUBPROTOCOL)],
+            proxy=None,
+        )
+        await ws.send(encode(ALICE_HELLO))
+        await ws.recv()
+        await until(lambda: hub.registry.get("alice") is not None)
+        headers = {"authorization": f"Bearer {KEY}"}
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            before = await client.get("/a/alice/v1/models", headers=headers)
+            assert before.status_code == 200
+            other = FileTokenStore(path)
+            (entry,) = other.entries()
+            assert other.revoke(entry.id)
+            after = await client.get("/a/alice/v1/models", headers=headers)
+        assert (after.status_code, after.json()) == (
+            503,
+            err("no connector is online for this account", "liteaicli_connector_offline"),
+        )
+        with contextlib.suppress(Exception):
+            while True:
+                await asyncio.wait_for(ws.recv(), 3)
+        assert ws.close_code == 4401
 
 
 # ---- liteaicli hub serve ------------------------------------------------------------------------

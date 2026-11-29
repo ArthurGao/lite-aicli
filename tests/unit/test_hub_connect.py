@@ -886,3 +886,65 @@ def test_the_quiet_filter_is_installed_once() -> None:
     hub_connect.quiet_server_loggers()
     filters = logging.getLogger("uvicorn.error").filters
     assert sum(isinstance(f, hub_connect._NoWebsocketsDebug) for f in filters) == 1
+
+
+async def test_a_sender_queued_behind_a_slow_but_progressing_write_is_not_killed() -> None:
+    """The send deadline covers the socket write only, not the wait for the send lock."""
+    clock = FakeClock()
+    writes: list[str] = []
+
+    class SlowSocket(MemSocket):
+        async def send(self, text: str) -> None:
+            await clock.sleep(2 * PING_S)  # each write takes 2/3 of the 3 x ping_s deadline
+            writes.append(text)
+
+    sock = SlowSocket()
+    conn = Connection(
+        sock,
+        account="alice",
+        hello=HELLO_ALICE,
+        still_valid=Validity(),
+        ping_s=PING_S,
+        sleep=clock.sleep,
+        clock=clock.time,
+    )
+    first = asyncio.create_task(conn.request(request("one")))
+    second = asyncio.create_task(conn.request(request("two")))
+    await spin()
+    await clock.advance(2 * PING_S)  # the first write ends; the second starts
+    await clock.advance(PING_S)  # 3 x ping_s since the second sender queued
+    assert not conn.closed
+    await clock.advance(PING_S)  # the second write ends
+    await asyncio.wait_for(asyncio.gather(first, second), 3)
+    assert [json.loads(decode_body(w))["x"] for w in writes] == ["one", "two"]
+    assert not conn.closed
+
+
+async def test_a_stuck_write_still_closes_the_socket_and_fails_the_queued_sender() -> None:
+    clock = FakeClock()
+    sock = MemSocket()
+    sock.stuck = True
+    conn = Connection(
+        sock,
+        account="alice",
+        hello=HELLO_ALICE,
+        still_valid=Validity(),
+        ping_s=PING_S,
+        sleep=clock.sleep,
+        clock=clock.time,
+    )
+    first = asyncio.create_task(conn.request(request("one")))
+    second = asyncio.create_task(conn.request(request("two")))
+    await spin()
+    await clock.advance(3 * PING_S)
+    for task in (first, second):
+        with pytest.raises(HubRequestError) as caught:
+            await asyncio.wait_for(task, 3)
+        assert caught.value.code == "connector_lost"
+    assert conn.closed and conn.close_code == 1011
+
+
+def decode_body(text: str) -> str:
+    frame = decode(text)
+    assert isinstance(frame, Request)
+    return frame.body

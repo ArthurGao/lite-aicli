@@ -41,6 +41,7 @@ import json
 import logging
 import math
 import re
+import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping
 from typing import Any
 
@@ -90,23 +91,38 @@ _NESTED_READ_KEYS = {"response_format": ("type",), "stream_options": ("include_u
 
 _INVALID = "invalid_request_error"
 
-# The hub's own message for each `error` frame code; the connector's text is never passed on.
-_CODE_MESSAGES: dict[str, str] = {
-    "upstream_unknown": "the connector has no such upstream",
-    "not_allowed": "the connector does not allow this request",
-    "over_limit": "a daily limit of this account is reached",
-    "busy": "the upstream is busy; retry shortly",
-    "upstream_unreachable": "the connector could not reach its upstream",
-    "upstream_lost": "the connector lost its upstream",
-    "unsupported_body": "the upstream's reply is not text",
-    "protocol": "the connector broke the protocol",
-    "bad_request": "the connector refused the request as invalid",
-    "model_not_allowed": "the requested model is not allowed",
-    "unsupported_feature": "the upstream does not support a feature the request uses",
-    "usage_unavailable": "the connector could not record usage",
-    "upstream_error": "the upstream failed",
+# The hub's own answer to each `error` frame code before a head: (status, type, message). The
+# frame's own status, type and message are never used (a stolen-token connector must not choose
+# what the host sees); design §6.3, and for the codes it does not list, the library's statuses.
+_ERRORS: dict[str, tuple[int, str, str]] = {
+    "busy": (429, "liteaicli_busy", "the upstream is busy; retry shortly"),
+    "over_limit": (429, "liteaicli_over_limit", "a daily limit of this account is reached"),
+    "upstream_unreachable": (
+        502,
+        "liteaicli_upstream_unreachable",
+        "the connector could not reach its upstream",
+    ),
+    "not_allowed": (502, "liteaicli_not_allowed", "the connector does not allow this request"),
+    "upstream_unknown": (502, "liteaicli_upstream_unknown", "the connector has no such upstream"),
+    "unsupported_body": (502, "liteaicli_unsupported_body", "the upstream's reply is not text"),
+    "protocol": (502, "liteaicli_protocol", "the connector broke the protocol"),
+    "bad_request": (400, "liteaicli_bad_request", "the connector refused the request as invalid"),
+    "model_not_allowed": (400, "liteaicli_model_not_allowed", "the requested model is not allowed"),
+    "unsupported_feature": (
+        400,
+        "liteaicli_unsupported_feature",
+        "the upstream does not support a feature the request uses",
+    ),
+    "usage_unavailable": (
+        503,
+        "liteaicli_usage_unavailable",
+        "the connector could not record usage",
+    ),
+    "upstream_error": (502, "liteaicli_upstream_error", "the upstream failed"),
+    "upstream_lost": (502, "liteaicli_upstream_lost", "the connector lost its upstream"),
 }
-_UNKNOWN_CODE_MESSAGE = "the connector could not serve the request"
+_RETRY_AFTER = {"busy": ((b"retry-after", b"1"),)}
+_BODILESS = (204, 304)
 
 # The hub's own failures before a head: (status, type, message).
 _FAILURES: dict[str, tuple[int, str, str]] = {
@@ -222,6 +238,10 @@ class Facade:
         self._key = facade_key.encode("utf-8")
         self._peers = parse_peers(facade_peers)
         self._head_timeout_s = float(head_timeout_s)
+        # Requests in flight per upstream of each live connection (admission, max_concurrency).
+        self._slots: weakref.WeakKeyDictionary[Connection, dict[str, int]] = (
+            weakref.WeakKeyDictionary()
+        )
         quiet_cut_replies()
 
     # -- guards --
@@ -272,6 +292,8 @@ class Facade:
         try:
             account = self._guard(scope)
             conn = self._live(account)
+            if not await conn.still_valid():  # a revoke since the last ping tick
+                raise _failure("connector_offline")
         except _Refused as refusal:
             await _send_refusal(send, refusal)
             return
@@ -295,9 +317,14 @@ class Facade:
             conn = self._live(account)
             upstream = _choose(conn.hello, parsed, named)
             _check_features(upstream, parsed)
+            slots = self._slots.setdefault(conn, {})
+            if slots.get(upstream.name, 0) >= upstream.max_concurrency:
+                raise _Refused(429, _ERRORS["busy"][2], "liteaicli_busy", _RETRY_AFTER["busy"])
         except _Refused as refusal:
             await _send_refusal(send, refusal)
             return
+        # Held from admission until the exchange is over, whatever ends it.
+        slots[upstream.name] = slots.get(upstream.name, 0) + 1
         frame = Request(
             "r", named, "POST", CHAT_PATH, (("content-type", "application/json"),), text
         )
@@ -307,7 +334,10 @@ class Facade:
             (b"x-liteaicli-upstream", upstream.name.encode()),
             (b"x-liteaicli-connector", conn.hello.connector.encode()),
         )
-        await _Exchange(conn, account, frame, added, self._head_timeout_s).run(receive, send)
+        try:
+            await _Exchange(conn, account, frame, added, self._head_timeout_s).run(receive, send)
+        finally:
+            slots[upstream.name] -= 1
 
 
 def _failure(code: str) -> _Refused:
@@ -539,8 +569,11 @@ class _Exchange:
         if isinstance(first, Error):
             await _send_refusal(send, _error_refusal(first))
             return
-        if not isinstance(first, Head):  # the registry hands out a head or an error first
+        if not isinstance(first, Head) or first.status < 200:  # no informational heads
             await _send_refusal(send, _failure("protocol"))
+            return  # `run` cancels the request on the way out
+        if first.status in _BODILESS:
+            await self._bodiless(handle, first, send)
             return
         await send(
             {
@@ -551,11 +584,36 @@ class _Exchange:
         )
         self._cut = await _pump(handle, send)
 
+    async def _bodiless(self, handle: RequestHandle, head: Head, send: Send) -> None:
+        """A 204 or 304 reply: held until its end, so chunk data (which the status forbids)
+        is still a clean 502 `protocol`."""
+        while True:
+            try:
+                item = await handle.next()
+            except HubRequestError as exc:
+                if exc.code != "cancelled":
+                    await _send_refusal(send, _failure(exc.code))
+                return
+            if isinstance(item, Chunk) and not item.data:
+                continue
+            if not isinstance(item, End):
+                refusal = _error_refusal(item) if isinstance(item, Error) else None
+                await _send_refusal(send, refusal or _failure("protocol"))
+                return
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": head.status,
+                    "headers": [*_reply_headers(head), *self._added],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+
 
 def _error_refusal(frame: Error) -> _Refused:
-    message = _CODE_MESSAGES.get(frame.code, _UNKNOWN_CODE_MESSAGE)
-    extra = ((b"retry-after", b"1"),) if frame.code == "busy" else ()
-    return _Refused(frame.status, message, frame.type, extra)
+    status, type_, message = _ERRORS.get(frame.code, _ERRORS["upstream_error"])
+    return _Refused(status, message, type_, _RETRY_AFTER.get(frame.code, ()))
 
 
 async def _pump(handle: RequestHandle, send: Send) -> str | None:

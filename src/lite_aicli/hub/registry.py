@@ -245,12 +245,7 @@ class Connection:
     async def request(self, frame: Request) -> RequestHandle:
         """Send `frame` under an id this connection issues (the frame's own id is replaced, so an
         id is never reused); the handle yields the reply."""
-        if self.closed:
-            raise HubRequestError("connector_offline")
-        if not await self._still_valid():
-            await self.close(CLOSE_BAD_TOKEN, "the pairing token was revoked")
-            raise HubRequestError("connector_offline")
-        if self.closed:
+        if not await self.still_valid():
             raise HubRequestError("connector_offline")
         rid = f"h{next(self._ids)}"
         handle = RequestHandle(rid, self)
@@ -267,6 +262,16 @@ class Connection:
             self._spawn(self._send_quietly(Cancel(rid)))
             raise
         return handle
+
+    async def still_valid(self) -> bool:
+        """Whether the connection is open and its pairing token still exists; a revoked token
+        closes the socket with 4401 first."""
+        if self.closed:
+            return False
+        if not await self._still_valid():
+            await self.close(CLOSE_BAD_TOKEN, "the pairing token was revoked")
+            return False
+        return not self.closed
 
     async def cancel(self, request_id: str) -> None:
         handle = self._inflight.pop(request_id, None)
@@ -291,14 +296,14 @@ class Connection:
         text = encode(frame)
         deadline = 3 * self.ping_s
 
-        async def locked() -> None:
+        # The deadline covers the write itself, not the wait for the lock: a sender queued behind
+        # slow but progressing writes is not killed, and a stuck write's own deadline closes the
+        # socket, after which every queued sender finds it closed.
+        try:
             async with self._lock:
                 if self.closed:
                     raise _Gone
-                await self._socket.send(text)
-
-        try:
-            await within(locked(), deadline, self._sleep)
+                await within(self._socket.send(text), deadline, self._sleep)
         except TimeoutError:
             self._shut(CLOSE_INTERNAL, f"a send to the connector took over {deadline} s")
             raise _Gone from None
