@@ -170,7 +170,8 @@ def _token_store(file: Path | None) -> Iterator[FileTokenStore]:
         typer.echo(f"liteaicli: {exc}", err=True)
         raise typer.Exit(1) from None
     except OSError as exc:
-        typer.echo(f"liteaicli: {exc.strerror or type(exc).__name__}", err=True)
+        where = f"{exc.filename}: " if exc.filename else ""
+        typer.echo(f"liteaicli: {where}{exc.strerror or type(exc).__name__}", err=True)
         raise typer.Exit(1) from None
 
 
@@ -181,13 +182,13 @@ def token_create(
     file: TokenFileOption = None,
 ) -> None:
     """Create a pairing token for an account and print it (shown only this once)."""
+    from lite_aicli.hub.tokens import token_id
+
     with _token_store(file) as store:
         token = store.add(account, label)
-        entry = store.lookup(token)
-    token_id = entry.id if entry is not None else "?"
     typer.echo(token)
     typer.echo(
-        f"liteaicli: created token {token_id} for account {account}; it is shown only now "
+        f"liteaicli: created token {token_id(token)} for account {account}; it is shown only now "
         "and cannot be shown again",
         err=True,
     )

@@ -102,6 +102,11 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def token_id(token: str) -> str:
+    """The id a store gives `token`: the first 8 hex digits of its SHA-256."""
+    return _digest(token)[:8]
+
+
 def _draw() -> str:
     return PREFIX + base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
 
@@ -245,7 +250,10 @@ class FileTokenStore(_BaseStore):
             link = os.lstat(self._path)
             if stat.S_ISLNK(link.st_mode):
                 return _signature(link), self._fail("is a symbolic link")
-            fd = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW)
+            if not stat.S_ISREG(link.st_mode):  # opening a FIFO would block
+                return _signature(link), self._fail("is not a regular file")
+            # O_NONBLOCK: a FIFO swapped in after the check must not block the open either
+            fd = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             return None, {}
         except OSError as exc:

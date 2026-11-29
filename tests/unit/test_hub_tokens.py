@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import stat
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -285,6 +286,21 @@ def test_an_unwritten_last_seen_survives_a_reread(path: Path, clock: Clock) -> N
     assert found is not None and found.last_seen == T0 + timedelta(seconds=10)
 
 
+def test_a_touch_on_a_stale_copy_does_not_bring_a_revoked_token_back(
+    path: Path, clock: Clock
+) -> None:
+    hub = FileTokenStore(path, clock=clock)
+    token = hub.add("default", "")
+    entry = hub.lookup(token)  # the hub's copy now holds the entry
+    assert entry is not None
+    assert FileTokenStore(path, clock=clock).revoke(entry.id) is True
+    clock.now = T0 + timedelta(seconds=61)  # past the write limit, so touch would write
+    hub.touch(entry.id)
+    assert hub.lookup(token) is None
+    assert FileTokenStore(path, clock=clock).lookup(token) is None
+    assert json.loads(path.read_text())["tokens"] == []
+
+
 def _good(token: str = "lac_" + "A" * 43) -> dict[str, object]:
     return {
         "sha256": _sha(token),
@@ -380,6 +396,66 @@ def test_a_file_readable_by_others_is_refused(path: Path, mode: int) -> None:
     assert str(info.value) == f"token file {path}: must have mode 600 (it has {mode:o})"
 
 
+def _within(seconds: float, call: Callable[[], object]) -> BaseException | None:
+    """Runs `call` in a daemon thread; fails the test if it has not returned in time."""
+    outcome: list[BaseException | None] = []
+
+    def run() -> None:
+        try:
+            call()
+            outcome.append(None)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        pytest.fail(f"the store call did not return within {seconds} s", pytrace=False)
+    return outcome[0]
+
+
+def _release(fifo: Path) -> None:
+    """Unblocks a reader stuck opening `fifo` (a regression), so no thread outlives the test."""
+    try:
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+
+
+def test_a_fifo_at_the_path_is_refused_without_blocking(path: Path) -> None:
+    path.parent.mkdir(mode=0o700)
+    os.mkfifo(path, 0o600)
+    try:
+        error = _within(2, FileTokenStore(path).entries)
+    finally:
+        _release(path)
+    assert isinstance(error, TokenFileError)
+    assert str(error) == f"token file {path}: is not a regular file"
+
+
+def test_a_fifo_swapped_in_after_the_check_does_not_block_either(
+    path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    regular = tmp_path / "regular.json"
+    _write(regular, json.dumps({"version": 1, "tokens": []}).encode())
+    path.parent.mkdir(mode=0o700)
+    os.mkfifo(path, 0o600)
+    real_lstat = os.lstat
+
+    def lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        # the path looks like a regular file when checked, and is a FIFO when opened
+        return real_lstat(regular if Path(p) == path else p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    try:
+        error = _within(2, FileTokenStore(path).entries)
+    finally:
+        _release(path)
+    assert isinstance(error, TokenFileError)
+    assert str(error) == f"token file {path}: is not a regular file"
+
+
 def test_a_symlink_is_refused(path: Path, tmp_path: Path) -> None:
     target = tmp_path / "real.json"
     _write(target, json.dumps({"version": 1, "tokens": []}).encode())
@@ -463,6 +539,28 @@ def test_revoke_removes_one_and_an_unknown_id_exits_1(path: Path, cli_clock: Clo
     assert FileTokenStore(path).lookup(token) is None
     again = runner.invoke(cli.app, ["hub", "token", "revoke", entry.id, "--file", str(path)])
     assert (again.exit_code, again.stderr) == (1, f"liteaicli: no token with id {entry.id}\n")
+
+
+def test_create_prints_the_id_of_the_token_it_made_without_a_second_lookup(
+    path: Path, cli_clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FileTokenStore, "lookup", lambda self, token: None)
+    out, err = _create(path)
+    assert err.startswith(f"liteaicli: created token {_sha(out.strip())[:8]} for account alice;")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_an_os_error_names_the_path(path: Path) -> None:
+    path.parent.mkdir(mode=0o700)
+    path.parent.chmod(0o500)
+    try:
+        result = runner.invoke(
+            cli.app, ["hub", "token", "create", "--account", "a", "--file", str(path)]
+        )
+    finally:
+        path.parent.chmod(0o700)
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == f"liteaicli: {path}.lock: Permission denied\n"
 
 
 def test_create_refuses_a_bad_account_with_exit_2(path: Path) -> None:
