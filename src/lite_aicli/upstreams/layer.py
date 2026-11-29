@@ -286,6 +286,10 @@ class Upstreams:
         self._added = 0
 
     @property
+    def config(self) -> Config:
+        return self._config
+
+    @property
     def upstreams(self) -> tuple[Upstream, ...]:
         return self._upstreams
 

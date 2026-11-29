@@ -147,3 +147,13 @@ def test_the_protocol_package_loads_nothing_third_party_or_from_the_package() ->
     first, second = _run(code).splitlines()
     assert first == "[]"
     assert second == "[]"
+
+
+def test_the_connector_imports_only_protocol_and_upstreams_from_the_package() -> None:
+    code = (
+        "import lite_aicli.connector, lite_aicli.connector.session, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith(('lite_aicli.hub', "
+        "'lite_aicli.local', 'lite_aicli.drivers')) or m.split('.')[0] in "
+        "{'claude_agent_sdk', 'starlette', 'uvicorn', 'websockets'}))"
+    )
+    assert _run(code) == "[]"
