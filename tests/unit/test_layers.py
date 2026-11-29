@@ -173,7 +173,7 @@ def test_the_hub_imports_only_protocol_from_the_package() -> None:
     code = (
         "import lite_aicli.hub, lite_aicli.hub.tokens, sys;"
         "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.') and not "
-        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol'))));"
+        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol', 'lite_aicli.common'))));"
         "print(sorted(m for m in sys.modules if m.split('.')[0] in "
         "{'claude_agent_sdk', 'httpx', 'anyio', 'websockets'}))"
     )
@@ -199,7 +199,7 @@ def test_the_hub_endpoint_and_registry_import_no_driver_upstream_entrance_or_con
     code = (
         "import lite_aicli.hub.connect, lite_aicli.hub.registry, sys;"
         "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.') and not "
-        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol'))));"
+        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol', 'lite_aicli.common'))));"
         "print(sorted(m for m in sys.modules if m.split('.')[0] in {'claude_agent_sdk', 'httpx'}))"
     )
     first, second = _run(code).splitlines()
@@ -220,7 +220,7 @@ def test_the_facade_and_hub_app_import_only_hub_and_protocol_from_the_package() 
     code = (
         "import lite_aicli.hub.app, lite_aicli.hub.facade, sys;"
         "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.') and not "
-        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol'))));"
+        "m.startswith(('lite_aicli.hub', 'lite_aicli.protocol', 'lite_aicli.common'))));"
         "print(sorted(m for m in sys.modules if m.split('.')[0] in {'claude_agent_sdk', 'httpx'}));"
         "print(lite_aicli.hub.Hub.__module__)"
     )
@@ -237,3 +237,23 @@ def test_the_hub_package_loads_neither_the_facade_nor_the_app_until_asked() -> N
         "{'lite_aicli.hub.app', 'lite_aicli.hub.facade'}))"
     )
     assert _run(code) == "[]"
+
+
+def test_common_loads_nothing_third_party_or_from_the_package() -> None:
+    code = (
+        "import lite_aicli.common, sys;"
+        "std = set(sys.stdlib_module_names);"
+        "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.') "
+        "and m != 'lite_aicli.common'));"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] not in std "
+        "and not m.startswith(('lite_aicli', '_'))))"
+    )
+    first, second = _run(code).splitlines()
+    assert first == "[]"
+    assert second == "[]"
+
+
+def test_the_hub_exports_exactly_its_lazily_loaded_names() -> None:
+    import lite_aicli.hub as hub
+
+    assert hub.__all__ == sorted(hub._WHERE)

@@ -22,7 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from lite_aicli.upstreams.base import Upstream, UpstreamReply, close_within
+from lite_aicli.protocol import NESTED_READ_KEYS, READ_KEYS, ambiguous_key
+from lite_aicli.upstreams.base import CLOSE_GRACE_S, Upstream, UpstreamReply, close_within
 from lite_aicli.upstreams.config import CliUpstreamConfig, Config, HttpUpstreamConfig
 from lite_aicli.upstreams.errors import (
     AicliError,
@@ -45,7 +46,6 @@ UPSTREAM_HEADER = "X-LiteAICLI-Upstream"
 _LOG_REPLY_LIMIT = 65_536
 _REREAD_S = 0.25  # how stale the day's total and the reservations may be while replies stream
 _TTL_MARGIN_S = 60.0  # a reservation outlives its upstream's timeout by this much
-CLOSE_GRACE_S = 10.0  # how long a reply's cleanup may take before it is abandoned
 
 
 def default_state_dir() -> Path:
@@ -94,23 +94,12 @@ def _total_tokens(obj: Any) -> int | None:
     return total
 
 
-# Keys the layer or an upstream reads, at the top level and inside two of its objects: a key equal
-# to one of these after casefold() but not exactly it would mean different things to different
-# JSON readers, so it is refused, as is a repeated key in those objects.
-_READ_KEYS = ("model", "tools", "stream", "stream_options", "response_format", "messages")
-_NESTED_READ_KEYS = {"response_format": ("type",), "stream_options": ("include_usage",)}
-
-
 def _ambiguous(pairs: list[tuple[str, Any]], read: tuple[str, ...]) -> str | None:
-    """Why these keys are ambiguous ("repeats" or the read key a variant shadows), or None."""
+    """Why these keys are ambiguous ("repeats" or the read key a variant shadows), or None
+    (`READ_KEYS`, `NESTED_READ_KEYS`: the keys the layer or an upstream reads)."""
     if len({k for k, _ in pairs}) != len(pairs):
         return "repeats"
-    folded = {k.casefold(): k for k in read}
-    for key, _ in pairs:
-        name = folded.get(key.casefold())
-        if name is not None and key != name:
-            return name
-    return None
+    return ambiguous_key((k for k, _ in pairs), read)
 
 
 def _parse_body(body: bytes) -> dict[str, Any]:
@@ -128,14 +117,14 @@ def _parse_body(body: bytes) -> dict[str, Any]:
         raise BadRequest("the request body is not valid JSON") from None
     if not isinstance(parsed, dict):
         raise BadRequest("the request body must be a JSON object")
-    problem = _ambiguous(pairs_of[id(parsed)], _READ_KEYS)
+    problem = _ambiguous(pairs_of[id(parsed)], READ_KEYS)
     if problem == "repeats":
         raise BadRequest("the request body repeats a top-level key")
     if problem is not None:
         raise BadRequest(
             f"the request body has a top-level key that differs from `{problem}` only in case"
         )
-    for field, read in _NESTED_READ_KEYS.items():
+    for field, read in NESTED_READ_KEYS.items():
         value = parsed.get(field)
         if not isinstance(value, dict):
             continue

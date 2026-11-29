@@ -18,6 +18,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -27,21 +28,17 @@ from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
 import lite_aicli
-from lite_aicli.hub.registry import (
-    CLOSE_TOO_BIG,
-    DEFAULT_PING_S,
-    Connection,
-    Registry,
-    Sleep,
-    too_big,
-    within,
-)
+from lite_aicli.common import add_filter_once
+from lite_aicli.hub.registry import DEFAULT_PING_S, Connection, Registry, Sleep, within
 from lite_aicli.hub.tokens import TokenEntry, TokenStore
 from lite_aicli.protocol import (
     CLOSE_BAD_TOKEN,
+    CLOSE_GOING_AWAY,
     CLOSE_PROTOCOL,
+    CLOSE_TOO_BIG,
     CLOSE_VERSION,
     SUBPROTOCOL,
+    FrameTooBig,
     Hello,
     ProtocolError,
     decode,
@@ -99,19 +96,30 @@ class _NoWebsocketsDebug(logging.Filter):
         spec = importlib.util.find_spec("websockets")
         places = spec.submodule_search_locations if spec is not None else None
         self._root = str(Path(next(iter(places))).resolve()) if places else None
+        self._verdicts: dict[str, bool] = {}  # by record pathname: whether it is websockets'
+
+    def _in_websockets(self, pathname: str) -> bool:
+        verdict = self._verdicts.get(pathname)
+        if verdict is None:
+            assert self._root is not None
+            resolved = str(Path(pathname).resolve())
+            verdict = resolved == self._root or resolved.startswith(self._root + os.sep)
+            self._verdicts[pathname] = verdict
+        return verdict
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno > logging.DEBUG or self._root is None:
             return True
-        return not str(Path(record.pathname).resolve()).startswith(self._root)
+        return not self._in_websockets(record.pathname)
+
+
+_NO_WEBSOCKETS_DEBUG = _NoWebsocketsDebug()
 
 
 def quiet_server_loggers() -> None:
     """Install the filter on the loggers ASGI servers hand to `websockets` (once each)."""
     for name in _SERVER_LOGGERS:
-        logger = logging.getLogger(name)
-        if not any(isinstance(f, _NoWebsocketsDebug) for f in logger.filters):
-            logger.addFilter(_NoWebsocketsDebug())
+        add_filter_once(logging.getLogger(name), _NO_WEBSOCKETS_DEBUG)
 
 
 class ConnectEndpoint:
@@ -127,7 +135,7 @@ class ConnectEndpoint:
         sleep: Sleep = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if not 1 <= ping_s <= 3600:
+        if isinstance(ping_s, bool) or not isinstance(ping_s, int) or not 1 <= ping_s <= 3600:
             raise ValueError("ping_s must be 1 to 3600")
         self.registry = registry
         self._tokens = tokens
@@ -145,14 +153,11 @@ class ConnectEndpoint:
             return None
 
     def _still_there(self, token: str, entry: TokenEntry) -> bool:
-        found = self._lookup(token)
-        if found is None or found.account != entry.account or found.id != entry.id:
-            return False
         try:
-            self._tokens.touch(found.id)
-        except Exception as exc:
-            _log.warning("the token store failed to record last seen (%s)", type(exc).__name__)
-        return True
+            return self._tokens.check_and_touch(token, entry)
+        except Exception as exc:  # an untrusted token file refuses every token
+            _log.warning("the token store failed (%s): token refused", type(exc).__name__)
+            return False
 
     async def handle(self, ws: WebSocket) -> None:
         if SUBPROTOCOL not in ws.scope.get("subprotocols", []):
@@ -194,7 +199,7 @@ class ConnectEndpoint:
             await conn.run()
         finally:
             if not conn.closed:
-                await conn.close(1001, "the hub is stopping")
+                await conn.close(CLOSE_GOING_AWAY, "the hub is stopping")
 
     async def _hello(self, sock: _Socket, account: str) -> Hello | None:
         try:
@@ -204,11 +209,11 @@ class ConnectEndpoint:
             return None
         if raw is None:
             return None
-        if isinstance(raw, str) and too_big(raw):
-            await sock.close(CLOSE_TOO_BIG, "a frame was over the size limit")
-            return None
         try:
             frame = decode(raw) if isinstance(raw, str) else None
+        except FrameTooBig:
+            await sock.close(CLOSE_TOO_BIG, "a frame was over the size limit")
+            return None
         except ProtocolError:
             frame = None
         if not isinstance(frame, Hello) or not _same_account(raw, account):

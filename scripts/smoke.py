@@ -19,6 +19,7 @@ SIGTERM, or the overall deadline).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
@@ -182,11 +184,16 @@ def liteaicli(env: dict[str, str], cwd: Path, *args: str) -> subprocess.Complete
 _CHILDREN: list[subprocess.Popen[bytes]] = []
 
 
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """SIGKILL the child's process group (its own session), so nothing it started survives."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 def kill_children() -> None:
-    """Kill every child still running (idempotent; safe from the watchdog thread)."""
+    """Kill every child's process group (idempotent; safe from the watchdog thread)."""
     for proc in _CHILDREN:
-        if proc.poll() is None:
-            proc.kill()
+        _kill_group(proc)
     for proc in _CHILDREN:
         try:
             proc.wait(timeout=10)
@@ -197,12 +204,41 @@ def kill_children() -> None:
 def spawn(
     args: list[str], env: dict[str, str], cwd: Path, log: IO[bytes]
 ) -> subprocess.Popen[bytes]:
+    """Start `liteaicli` in a session of its own; it is registered before anything else runs."""
     exe = Path(sys.executable).parent / "liteaicli"
     proc = subprocess.Popen(
-        [str(exe), *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=log
+        [str(exe), *args],
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
     )
     _CHILDREN.append(proc)
     return proc
+
+
+Watched = list[tuple[subprocess.Popen[bytes], str, Path]]
+
+
+def wait_until(
+    ready: Callable[[], bool], what: str, watched: Watched, timeout_s: float = 30
+) -> None:
+    """Poll `ready` every 0.1 s until it holds (an OSError counts as not yet); fail as soon as a
+    watched child exits, or after `timeout_s` with the last watched child's log."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        for proc, name, log in watched:
+            check(proc.poll() is None, f"{name} exited early: {log.read_text()}")
+        if time.monotonic() >= deadline:
+            check(False, f"{what} within {timeout_s:g} s: {watched[-1][2].read_text()}")
+        try:
+            if ready():
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
 
 
 def stop(proc: subprocess.Popen[bytes], what: str, log: Path, *, uvicorn: bool = False) -> None:
@@ -214,7 +250,7 @@ def stop(proc: subprocess.Popen[bytes], what: str, log: Path, *, uvicorn: bool =
     try:
         code = proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_group(proc)
         proc.wait()
         check(False, f"{what} did not stop within 15 s of SIGTERM: {log.read_text()}")
     text = log.read_text()
@@ -242,19 +278,14 @@ def through_serve(env: dict[str, str], cwd: Path) -> None:
     port = free_port()
     base = f"http://127.0.0.1:{port}/v1"
     auth = {"Authorization": f"Bearer {TOKEN}"}
-    log = (cwd / "serve.log").open("wb")
-    proc = spawn(["serve", "--port", str(port)], env, cwd, log)
-    try:
-        deadline = time.monotonic() + 30
-        while True:
-            check(proc.poll() is None, f"serve exited early: {(cwd / 'serve.log').read_text()}")
-            check(time.monotonic() < deadline, "serve did not answer within 30 s")
-            try:
-                if call(f"{base}/models", headers=auth)[0] == 200:
-                    break
-            except OSError:
-                pass
-            time.sleep(0.1)
+    log_path = cwd / "serve.log"
+    with log_path.open("wb") as log:
+        proc = spawn(["serve", "--port", str(port)], env, cwd, log)
+        wait_until(
+            lambda: call(f"{base}/models", headers=auth)[0] == 200,
+            "serve did not answer",
+            [(proc, "serve", log_path)],
+        )
 
         request = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
         status, ctype, raw = call(f"{base}/chat/completions", request, auth)
@@ -272,14 +303,7 @@ def through_serve(env: dict[str, str], cwd: Path) -> None:
             f"{base}/chat/completions", request, {**auth, "Origin": "http://evil.example"}
         )
         check(status == 403, f"with an Origin: {status}, expected 403")
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        log.close()
+        stop(proc, "serve", log_path, uvicorn=True)  # a failure above leaves it to main's kill
 
 
 def facade_call(base: str) -> tuple[str, dict[str, str], str]:
@@ -357,42 +381,34 @@ def through_hub(env: dict[str, str], root: Path, fake_port: int) -> str:
         connector = spawn(
             ["connect", "--config", str(connect_config)], connect_env, root, connect_log
         )
-        try:
-            # The facade lists the models once the connector is attached (503 until then).
-            deadline = time.monotonic() + 30
-            auth = {"Authorization": f"Bearer {FACADE_KEY}"}
-            while True:
-                check(hub.poll() is None, f"hub serve exited early: {hub_log_path.read_text()}")
-                check(
-                    connector.poll() is None,
-                    f"connect exited early: {connect_log_path.read_text()}",
-                )
-                check(
-                    time.monotonic() < deadline,
-                    f"no connector attached within 30 s: {connect_log_path.read_text()}",
-                )
-                try:
-                    status, _, raw = call(f"{base}/models", headers=auth)
-                    if status == 200:
-                        break
-                except OSError:
-                    pass
-                time.sleep(0.1)
-            check(json.loads(raw)["data"][0]["id"] == MODEL, f"facade models {raw!r}")
+        # The facade lists the models once the connector is attached (503 until then).
+        auth = {"Authorization": f"Bearer {FACADE_KEY}"}
+        listed: list[bytes] = []
 
-            content, headers, client = facade_call(base)
-            check(content == ANSWER, f"facade reply {content!r}")
-            expected = {
-                "x-liteaicli-account": ACCOUNT,
-                "x-liteaicli-upstream": "fake",
-                "x-liteaicli-connector": version("lite-aicli"),
-            }
-            check(headers == expected, f"facade headers {headers}")
+        def attached() -> bool:
+            status, _, raw = call(f"{base}/models", headers=auth)
+            listed[:] = [raw]
+            return status == 200
 
-            stop(connector, "connect", connect_log_path)
-            stop(hub, "hub serve", hub_log_path, uvicorn=True)
-        finally:
-            kill_children()
+        wait_until(
+            attached,
+            "no connector attached",
+            [(hub, "hub serve", hub_log_path), (connector, "connect", connect_log_path)],
+        )
+        check(json.loads(listed[0])["data"][0]["id"] == MODEL, f"facade models {listed[0]!r}")
+
+        content, headers, client = facade_call(base)
+        check(content == ANSWER, f"facade reply {content!r}")
+        expected = {
+            "x-liteaicli-account": ACCOUNT,
+            "x-liteaicli-upstream": "fake",
+            "x-liteaicli-connector": version("lite-aicli"),
+        }
+        check(headers == expected, f"facade headers {headers}")
+
+        # A failure above leaves both children to main's kill.
+        stop(connector, "connect", connect_log_path)
+        stop(hub, "hub serve", hub_log_path, uvicorn=True)
     logged = connect_log_path.read_text()
     check(f"connected to the hub as account {ACCOUNT}" in logged, f"connect log: {logged}")
     for name in (hub_log_path, connect_log_path):

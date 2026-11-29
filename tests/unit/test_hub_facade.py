@@ -1067,7 +1067,7 @@ async def test_a_connector_status_that_disagrees_with_the_table_loses(
 
 
 def test_an_unknown_error_code_maps_to_502_upstream_error() -> None:
-    refusal = facade._error_refusal(Error("h1", "zzz_new", 400, "visit_evil_example_com", "x"))
+    refusal = facade._refuse_for(Error("h1", "zzz_new", 400, "visit_evil_example_com", "x"))
     assert (refusal.status, refusal.type, refusal.extra) == (502, "liteaicli_upstream_error", ())
     assert refusal.message == "the upstream failed"
 
@@ -1528,3 +1528,39 @@ def test_hub_serve_defaults_to_the_token_file_hub_token_uses(
     monkeypatch.setattr(hub_app, "run", lambda path, **kw: calls.append(path))
     assert runner.invoke(cli.app, ["hub", "serve"]).exit_code == 0
     assert calls == [state / "hub-tokens.json"]
+
+
+async def test_an_upstream_header_longer_than_the_protocols_names_is_400_and_never_forwarded() -> (
+    None
+):
+    """The header follows the protocol's upstream-name rule (at most 32 characters): a longer
+    name could never be in a `request` frame, so it is refused like any malformed name."""
+    hub = new_hub()
+    async with connectors(hub, alice=ALICE_HELLO) as fakes:
+        for value in (b"a" * 33, b"a" * 63):
+            raw = Raw([body()])
+            await call(hub, scope(headers=[(b"x-liteaicli-upstream", value)]), raw)
+            assert (raw.status(), raw.json()) == (
+                400,
+                err("the X-LiteAICLI-Upstream header is not an upstream name"),
+            )
+        raw, req, _ = await exchange(
+            hub,
+            fakes["alice"],
+            Head("x", 200, ()),
+            End("x"),
+            sc=scope(headers=[(b"x-liteaicli-upstream", b"claude")]),
+        )
+        assert req.upstream == "claude" and len(fakes["alice"].sock.requests()) == 1
+
+
+async def test_a_request_cancelled_on_the_hub_before_its_head_sends_the_host_nothing() -> None:
+    hub = new_hub()
+    async with connectors(hub, alice=ALICE_HELLO) as fakes:
+        raw = Raw([body()])
+        task = start(hub, scope(), raw)
+        req = await fakes["alice"].request()
+        await fakes["alice"].conn.cancel(req.id)
+        await asyncio.wait_for(task, 3)
+        assert raw.sent == []
+        assert Cancel(req.id) in fakes["alice"].sock.frames()

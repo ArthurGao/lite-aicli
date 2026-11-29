@@ -22,16 +22,20 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, Literal, Protocol
 
+from lite_aicli.common import race, retrieve
 from lite_aicli.protocol import (
     CLOSE_BAD_TOKEN,
+    CLOSE_GOING_AWAY,
+    CLOSE_INTERNAL,
     CLOSE_PROTOCOL,
     CLOSE_REPLACED,
-    MAX_FRAME,
+    CLOSE_TOO_BIG,
     Cancel,
     Chunk,
     End,
     Error,
     Frame,
+    FrameTooBig,
     Head,
     Hello,
     Ping,
@@ -49,9 +53,6 @@ _log = logging.getLogger(__name__)
 QUEUE_BYTES = 4 * 1024 * 1024  # chunk data buffered per request before it is cut (design §4.2)
 DEFAULT_PING_S = 20
 CLOSE_TIMEOUT_S = 5.0  # real time: bounds sending the close frame itself
-CLOSE_INTERNAL = 1011
-CLOSE_GOING_AWAY = 1001
-CLOSE_TOO_BIG = 1009
 
 Failure = Literal["connector_offline", "connector_lost", "slow_consumer", "protocol", "cancelled"]
 Reply = Head | Chunk | End | Error
@@ -82,32 +83,12 @@ class _Gone(Exception):
     """The connection is closed: nothing more is sent on it."""
 
 
-def _retrieve(task: asyncio.Future[Any]) -> None:
-    if not task.cancelled():
-        task.exception()
-
-
 async def within[T](aw: Awaitable[T], seconds: float, sleep: Sleep) -> T:
     """`aw`'s result, or `TimeoutError` once `sleep(seconds)` returns first (injected clock)."""
-    work = asyncio.ensure_future(aw)
-    work.add_done_callback(_retrieve)
-    timer = asyncio.ensure_future(sleep(seconds))
-    try:
-        await asyncio.wait({work, timer}, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        timer.cancel()
-        if not work.done():
-            work.cancel()
-    if work.done() and not work.cancelled():
-        return work.result()
-    raise TimeoutError
-
-
-def too_big(text: str) -> bool:
-    """Whether `text` is over `MAX_FRAME` bytes in UTF-8 (counted only when it could be)."""
-    if len(text) > MAX_FRAME:
-        return True
-    return len(text) > MAX_FRAME // 4 and len(text.encode("utf-8", "surrogatepass")) > MAX_FRAME
+    done = await race(aw, sleep(seconds))
+    if done is None or done.cancelled():
+        raise TimeoutError
+    return done.result()
 
 
 class RequestHandle:
@@ -117,7 +98,7 @@ class RequestHandle:
     def __init__(self, request_id: str, connection: Connection) -> None:
         self.id = request_id
         self._connection = connection
-        self._items: deque[Reply] = deque()
+        self._items: deque[tuple[Reply, int]] = deque()  # each with its chunk bytes (0 if none)
         self._bytes = 0
         self._state: Literal["sent", "streaming", "done"] = "sent"
         self._failure: Failure | None = None
@@ -133,9 +114,8 @@ class RequestHandle:
     async def next(self) -> Reply:
         while True:
             if self._items:
-                item = self._items.popleft()
-                if isinstance(item, Chunk):
-                    self._bytes -= len(item.data.encode("utf-8"))
+                item, size = self._items.popleft()
+                self._bytes -= size
                 if isinstance(item, End | Error):
                     self._returned_last = True
                 return item
@@ -167,6 +147,7 @@ class RequestHandle:
 
     def _offer(self, frame: Reply) -> Failure | None:
         """Take one frame from the reader; a problem that cuts the request is returned."""
+        size = 0
         if isinstance(frame, Error):
             self._state = "done"
         elif isinstance(frame, Head):
@@ -176,13 +157,13 @@ class RequestHandle:
         elif self._state != "streaming":  # a chunk or end before the head
             return "protocol"
         elif isinstance(frame, Chunk):
-            size = len(frame.data.encode("utf-8"))
+            size = len(frame.data.encode("utf-8"))  # counted once, kept with the frame
             if self._bytes + size > QUEUE_BYTES:
                 return "slow_consumer"
             self._bytes += size
         else:
             self._state = "done"
-        self._items.append(frame)
+        self._items.append((frame, size))
         self._wake.set()
         return None
 
@@ -198,6 +179,26 @@ class RequestHandle:
             self._bytes = 0
             self._wake.set()
             self._cut.set()
+
+
+class Slot:
+    """One request's place in an upstream's `max_concurrency` on a connection; released once,
+    by `release()` or on leaving its `with` block."""
+
+    def __init__(self, counts: dict[str, int], upstream: str) -> None:
+        self._counts: dict[str, int] | None = counts
+        self._upstream = upstream
+
+    def release(self) -> None:
+        counts, self._counts = self._counts, None
+        if counts is not None:
+            counts[self._upstream] -= 1
+
+    def __enter__(self) -> Slot:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
 
 
 class Connection:
@@ -226,6 +227,7 @@ class Connection:
         self._last_rx = clock()
         self._ids = itertools.count(1)
         self._inflight: dict[str, RequestHandle] = {}
+        self._reserved: dict[str, int] = {}  # admitted requests per upstream (max_concurrency)
         self._lock = asyncio.Lock()
         self._closed = asyncio.Event()
         self._closer: asyncio.Task[None] | None = None
@@ -241,6 +243,14 @@ class Connection:
         return len(self._inflight)
 
     # -- requests --
+
+    def reserve(self, upstream: str, limit: int) -> Slot | None:
+        """Take one of `upstream`'s `limit` places on this connection, held until the slot is
+        released; None when all are taken."""
+        if self._reserved.get(upstream, 0) >= limit:
+            return None
+        self._reserved[upstream] = self._reserved.get(upstream, 0) + 1
+        return Slot(self._reserved, upstream)
 
     async def request(self, frame: Request) -> RequestHandle:
         """Send `frame` under an id this connection issues (the frame's own id is replaced, so an
@@ -322,7 +332,7 @@ class Connection:
         task = asyncio.ensure_future(aw)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        task.add_done_callback(_retrieve)
+        task.add_done_callback(retrieve)
 
     # -- running --
 
@@ -333,7 +343,7 @@ class Connection:
         closed = asyncio.ensure_future(self._closed.wait())
         tasks = {reader, ticker, closed}
         for task in tasks:
-            task.add_done_callback(_retrieve)
+            task.add_done_callback(retrieve)
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in (reader, ticker):
@@ -356,44 +366,51 @@ class Connection:
             await self._wait_closer()
 
     async def _read(self) -> None:
-        while True:
-            raw = await self._socket.receive()
-            if raw is None:
-                self._shut(None, "")
-                return
-            self._last_rx = self._clock()
-            if isinstance(raw, bytes):
-                self._shut(CLOSE_PROTOCOL, "binary frames are not part of the protocol")
-                return
-            if too_big(raw):
-                self._shut(CLOSE_TOO_BIG, "a frame was over the size limit")
-                return
+        # One message at a time, held only while `_take` runs: a slow path never keeps the
+        # previous frame's text alive.
+        while await self._take(await self._socket.receive()):
+            pass
+
+    async def _take(self, raw: str | bytes | None) -> bool:
+        """Handle one message from the connector; False once reading must stop."""
+        if raw is None:
+            self._shut(None, "")
+            return False
+        self._last_rx = self._clock()
+        if isinstance(raw, bytes):
+            self._shut(CLOSE_PROTOCOL, "binary frames are not part of the protocol")
+            return False
+        try:
+            frame = decode(raw)
+        except FrameTooBig:
+            self._shut(CLOSE_TOO_BIG, "a frame was over the size limit")
+            return False
+        except ProtocolError as exc:
+            if exc.frame_id is None:
+                _log.info("account %s: the connector broke the protocol", self.account)
+                self._shut(CLOSE_PROTOCOL, "the connector sent a frame that broke the protocol")
+                return False
+            self._cut(exc.frame_id, "protocol", "a frame that broke the protocol")
+            return True
+        del raw
+        if isinstance(frame, Ping):
             try:
-                frame = decode(raw)
-            except ProtocolError as exc:
-                if exc.frame_id is None:
-                    _log.info("account %s: the connector broke the protocol", self.account)
-                    self._shut(CLOSE_PROTOCOL, "the connector sent a frame that broke the protocol")
-                    return
-                self._cut(exc.frame_id, "protocol", "a frame that broke the protocol")
-                continue
-            if isinstance(frame, Ping):
-                try:
-                    await self._send(Pong())
-                except _Gone:
-                    return
-            elif isinstance(frame, Pong):
-                pass
-            elif isinstance(frame, Unknown):
-                _log.info("account %s: dropped a frame of unknown type %s", self.account, frame.t)
-            elif isinstance(frame, Error) and frame.id is None:
-                _log.info("account %s: the connector reported %s", self.account, frame.code)
-            elif isinstance(frame, Head | Chunk | End | Error):
-                self._route(frame)
-            else:  # hello, welcome, request or cancel: never sent by a connector once welcomed
-                _log.info("account %s: the connector sent a %s frame", self.account, _kind(frame))
-                self._shut(CLOSE_PROTOCOL, "the connector sent a frame only the hub sends")
-                return
+                await self._send(Pong())
+            except _Gone:
+                return False
+        elif isinstance(frame, Pong):
+            pass
+        elif isinstance(frame, Unknown):
+            _log.info("account %s: dropped a frame of unknown type %s", self.account, frame.t)
+        elif isinstance(frame, Error) and frame.id is None:
+            _log.info("account %s: the connector reported %s", self.account, frame.code)
+        elif isinstance(frame, Head | Chunk | End | Error):
+            self._route(frame)
+        else:  # hello, welcome, request or cancel: never sent by a connector once welcomed
+            _log.info("account %s: the connector sent a %s frame", self.account, _kind(frame))
+            self._shut(CLOSE_PROTOCOL, "the connector sent a frame only the hub sends")
+            return False
+        return True
 
     def _route(self, frame: Reply) -> None:
         assert frame.id is not None
@@ -453,7 +470,7 @@ class Connection:
         if code is not None:
             _log.info("account %s: connection closed with %s: %s", self.account, code, reason)
             self._closer = asyncio.ensure_future(self._close_socket(code, reason))
-            self._closer.add_done_callback(_retrieve)
+            self._closer.add_done_callback(retrieve)
         else:
             _log.info("account %s: the connector went away", self.account)
 

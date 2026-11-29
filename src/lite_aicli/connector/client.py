@@ -25,9 +25,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from lite_aicli.connector.session import CLOSE_GRACE_S, Session
+from lite_aicli.common import race, retrieve
+from lite_aicli.connector.session import Session
 from lite_aicli.protocol import (
     CLOSE_BAD_TOKEN,
+    CLOSE_GOING_AWAY,
+    CLOSE_INTERNAL,
     CLOSE_PROTOCOL,
     CLOSE_REPLACED,
     CLOSE_VERSION,
@@ -41,6 +44,7 @@ from lite_aicli.protocol import (
     decode,
     encode,
 )
+from lite_aicli.upstreams.base import CLOSE_GRACE_S
 from lite_aicli.upstreams.config import Config, ip_is_loopback, loopback_host, url_parts
 from lite_aicli.upstreams.errors import ConfigError
 
@@ -60,8 +64,6 @@ BACKOFF_MAX_S = 60.0
 JITTER = 0.2
 SHUTDOWN_BUDGET_S = CLOSE_GRACE_S + 2.0  # the session's close grace, plus room to finish
 
-_GOING_AWAY = 1001
-_INTERNAL = 1011
 _STOPS: dict[int, tuple[int, str]] = {
     CLOSE_BAD_TOKEN: (
         3,
@@ -189,11 +191,6 @@ def _why_not_connected(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def _retrieve(task: asyncio.Future[Any]) -> None:
-    if not task.cancelled():
-        task.exception()
-
-
 class _Timeout(Exception):
     pass
 
@@ -204,27 +201,10 @@ class _Down(Exception):
 
 async def _within[T](aw: Awaitable[T], seconds: float, sleep: Sleep) -> T:
     """`aw`'s result, or `_Timeout` once `sleep(seconds)` returns first (the clock is injected)."""
-    work = asyncio.ensure_future(aw)
-    work.add_done_callback(_retrieve)
-    timer = asyncio.ensure_future(sleep(seconds))
-    if await _first(work, timer):
-        return work.result()
-    raise _Timeout
-
-
-async def _first(work: asyncio.Future[Any], other: asyncio.Future[Any]) -> bool:
-    """Wait for either; cancel the one still pending. True when `work` finished (it wins a tie)."""
-    try:
-        await asyncio.wait({work, other}, return_when=asyncio.FIRST_COMPLETED)
-    except BaseException:
-        work.cancel()
-        other.cancel()
-        raise
-    other.cancel()
-    if work.done():
-        return True
-    work.cancel()
-    return False
+    done = await race(aw, sleep(seconds))
+    if done is None:
+        raise _Timeout
+    return done.result()
 
 
 class _Link:
@@ -259,8 +239,8 @@ class _Link:
     def _lost(self, exc: ConnectionClosed) -> None:
         if self._down.is_set():
             return
-        ours_first = exc.sent is not None and exc.rcvd_then_sent is not True
-        if ours_first and exc.sent is not None:  # websockets closed it (too big, ping timeout)
+        if exc.sent is not None and exc.rcvd_then_sent is not True:
+            # websockets closed it first (too big, ping timeout)
             reason = f": {exc.sent.reason}" if exc.sent.reason else ""
             self.why = f"the connector closed the connection, code {exc.sent.code}{reason}"
         elif exc.rcvd is not None:
@@ -287,7 +267,7 @@ class _Link:
             self.why = why
             self._went_down()
             self._closer = asyncio.create_task(self._ws.close(code, why))
-            self._closer.add_done_callback(_retrieve)
+            self._closer.add_done_callback(retrieve)
 
     # -- sending --
 
@@ -299,7 +279,7 @@ class _Link:
         try:
             await _within(self._ws.send(text), deadline, self._sleep)
         except _Timeout:
-            self._kill(_INTERNAL, f"a send to the hub took over {deadline} s")
+            self._kill(CLOSE_INTERNAL, f"a send to the hub took over {deadline} s")
             raise _Down from None
         except ConnectionClosed as exc:
             self._lost(exc)
@@ -318,10 +298,10 @@ class _Link:
         self._tasks += [talk, down, stopping]
         await asyncio.wait({talk, down, stopping}, return_when=asyncio.FIRST_COMPLETED)
         if stopping.done():
-            self._kill(_GOING_AWAY, "the connector is stopping")
+            self._kill(CLOSE_GOING_AWAY, "the connector is stopping")
         failure = talk.exception() if talk.done() and not talk.cancelled() else None
         if failure is not None:  # a bug: the caller's shutdown runs, then it surfaces
-            self._kill(_INTERNAL, "the connector failed")
+            self._kill(CLOSE_INTERNAL, "the connector failed")
             raise failure
 
     async def _talk(self) -> None:
@@ -342,7 +322,7 @@ class _Link:
         try:
             raw = await _within(self._ws.recv(), deadline, self._sleep)
         except _Timeout:
-            self._kill(_INTERNAL, f"no welcome from the hub within {deadline} s")
+            self._kill(CLOSE_INTERNAL, f"no welcome from the hub within {deadline} s")
             return False
         try:
             frame = decode(raw) if isinstance(raw, str) else None
@@ -361,32 +341,39 @@ class _Link:
 
     async def _read(self) -> None:
         """Ping and Cancel are handled at once; only a request may wait at the session's cap."""
-        while True:
-            raw = await self._ws.recv()
-            self._last_rx = self._clock()
-            try:
-                if not isinstance(raw, str):
-                    raise ProtocolError("frame must be text")
-                frame = decode(raw)
-            except ProtocolError as exc:
-                if exc.frame_id is None:
-                    _log.info("the hub sent a frame that broke the protocol")
-                    self._kill(CLOSE_PROTOCOL, "the hub sent a frame that broke the protocol")
-                    return
-                _log.info("the hub sent a frame that broke the protocol (request %s)", exc.frame_id)
-                await self._session.reject(exc.frame_id)
-                continue
-            if isinstance(frame, Ping):
-                await self._send(Pong())
-            elif not isinstance(frame, Pong):
-                await self._session.handle(frame)
+        # One message at a time, held only while `_take` runs: a request waiting at the cap
+        # does not keep the previous frame's text alive.
+        while await self._take(await self._ws.recv()):
+            pass
+
+    async def _take(self, raw: str | bytes) -> bool:
+        """Handle one message from the hub; False once reading must stop."""
+        self._last_rx = self._clock()
+        try:
+            if not isinstance(raw, str):
+                raise ProtocolError("frame must be text")
+            frame = decode(raw)
+        except ProtocolError as exc:
+            if exc.frame_id is None:
+                _log.info("the hub sent a frame that broke the protocol")
+                self._kill(CLOSE_PROTOCOL, "the hub sent a frame that broke the protocol")
+                return False
+            _log.info("the hub sent a frame that broke the protocol (request %s)", exc.frame_id)
+            await self._session.reject(exc.frame_id)
+            return True
+        del raw
+        if isinstance(frame, Ping):
+            await self._send(Pong())
+        elif not isinstance(frame, Pong):
+            await self._session.handle(frame)
+        return True
 
     async def _keepalive(self) -> None:
         while True:
             await self._sleep(self._ping_s)
             idle = 3 * self._ping_s
             if self._clock() - self._last_rx >= idle:
-                self._kill(_INTERNAL, f"no frame read from the hub for {idle} s")
+                self._kill(CLOSE_INTERNAL, f"no frame read from the hub for {idle} s")
                 return
             try:
                 await self._send(Ping())
@@ -395,7 +382,7 @@ class _Link:
 
     async def shutdown(self) -> None:
         """Close the socket, stop the reader, then close every request (bounded)."""
-        self._kill(_GOING_AWAY, "the connector is stopping")
+        self._kill(CLOSE_GOING_AWAY, "the connector is stopping")
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -490,11 +477,10 @@ class _Stopped(Exception):
 
 
 async def _until_stopped[T](aw: Awaitable[T], stop: asyncio.Event) -> T:
-    work = asyncio.ensure_future(aw)
-    work.add_done_callback(_retrieve)
-    if await _first(work, asyncio.ensure_future(stop.wait())):
-        return work.result()
-    raise _Stopped
+    done = await race(aw, stop.wait())
+    if done is None:
+        raise _Stopped
+    return done.result()
 
 
 def _exit_now(code: int) -> None:

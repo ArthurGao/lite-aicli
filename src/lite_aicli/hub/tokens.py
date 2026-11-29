@@ -17,10 +17,12 @@ every token and never answers from a stale copy. No message quotes a token or th
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -34,7 +36,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from lite_aicli.protocol.codec import _ACCOUNT  # the one account-name rule (design §6.5)
+from lite_aicli.protocol import ACCOUNT, no_duplicates  # ACCOUNT: the one account-name rule
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_FILE = "hub-tokens.json"  # in the state directory, when no file is named
 PREFIX = "lac_"
@@ -46,6 +50,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MAX_FILE = 1024 * 1024
 _VERSION = 1
 _ENTRY_KEYS = frozenset({"sha256", "account", "label", "created", "last_seen"})
+_ID_LEN = 8  # hex digits of the hash that make an entry's id
 
 Clock = Callable[[], datetime]
 
@@ -76,6 +81,8 @@ class TokenStore(Protocol):
 
     def touch(self, token_id: str) -> None: ...
 
+    def check_and_touch(self, token: str, entry: TokenEntry) -> bool: ...
+
     def entries(self) -> list[TokenEntry]: ...
 
 
@@ -89,7 +96,7 @@ class _Record:
 
     @property
     def id(self) -> str:
-        return self.sha256[:8]
+        return _id_of(self.sha256)
 
 
 _Records = dict[str, _Record]  # by id, in insertion order
@@ -103,9 +110,13 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _id_of(digest: str) -> str:
+    return digest[:_ID_LEN]
+
+
 def token_id(token: str) -> str:
     """The id a store gives `token`: the first 8 hex digits of its SHA-256."""
-    return _digest(token)[:8]
+    return _id_of(_digest(token))
 
 
 def _draw() -> str:
@@ -113,8 +124,8 @@ def _draw() -> str:
 
 
 def _check_input(account: str, label: str) -> None:
-    if not isinstance(account, str) or _ACCOUNT.fullmatch(account) is None:
-        raise TokenInputError(f"account must match {_ACCOUNT.pattern}")
+    if not isinstance(account, str) or ACCOUNT.fullmatch(account) is None:
+        raise TokenInputError(f"account must match {ACCOUNT.pattern}")
     if not isinstance(label, str) or len(label) > MAX_LABEL or not label.isprintable():
         raise TokenInputError(f"label must be at most {MAX_LABEL} printable characters")
 
@@ -147,15 +158,34 @@ class _BaseStore:
             last = seen
         return TokenEntry(rec.id, rec.account, rec.label, rec.created, last)
 
+    def _match(self, token: str) -> _Record | None:
+        """The record of `token` (one read of the records), or None."""
+        if not isinstance(token, str) or _SHAPE.fullmatch(token) is None:
+            return None
+        digest = _digest(token)
+        rec = self._records().get(_id_of(digest))
+        if rec is None or not hmac.compare_digest(rec.sha256, digest):
+            return None
+        return rec
+
     def lookup(self, token: str) -> TokenEntry | None:
         with self._mutex:
-            if not isinstance(token, str) or _SHAPE.fullmatch(token) is None:
-                return None
-            digest = _digest(token)
-            rec = self._records().get(digest[:8])
-            if rec is None or not hmac.compare_digest(rec.sha256, digest):
-                return None
-            return self._entry(rec)
+            rec = self._match(token)
+            return None if rec is None else self._entry(rec)
+
+    def check_and_touch(self, token: str, entry: TokenEntry) -> bool:
+        """Whether `token` still names `entry` (the same id and account); then its last-seen
+        time is recorded as `touch` records it, under one lock and one read of the records.
+        A failure to record last seen is logged (by type) and does not refuse the token."""
+        with self._mutex:
+            rec = self._match(token)
+            if rec is None or rec.account != entry.account or rec.id != entry.id:
+                return False
+            try:
+                self._touch(rec)
+            except Exception as exc:
+                _log.warning("the token store failed to record last seen (%s)", type(exc).__name__)
+            return True
 
     def add(self, account: str, label: str = "") -> str:
         with self._mutex:
@@ -182,25 +212,26 @@ class _BaseStore:
     def touch(self, token_id: str) -> None:
         with self._mutex:
             rec = self._records().get(token_id)
-            if rec is None:
-                return
-            now = self._now()
-            self._seen[token_id] = now
+            if rec is not None:
+                self._touch(rec)
 
-            def due(r: _Record | None) -> bool:
-                return r is not None and (
-                    r.last_seen is None or now - r.last_seen >= TOUCH_INTERVAL
-                )
+    def _touch(self, rec: _Record) -> None:
+        token_id = rec.id
+        now = self._now()
+        self._seen[token_id] = now
 
-            def stamp(records: _Records) -> bool:
-                r = records.get(token_id)
-                if r is None or not due(r):
-                    return False
-                records[token_id] = replace(r, last_seen=now)
-                return True
+        def due(r: _Record | None) -> bool:
+            return r is not None and (r.last_seen is None or now - r.last_seen >= TOUCH_INTERVAL)
 
-            if due(rec):
-                self._update(stamp)
+        def stamp(records: _Records) -> bool:
+            r = records.get(token_id)
+            if r is None or not due(r):
+                return False
+            records[token_id] = replace(r, last_seen=now)
+            return True
+
+        if due(rec):
+            self._update(stamp)
 
     def entries(self) -> list[TokenEntry]:
         with self._mutex:
@@ -318,10 +349,10 @@ class FileTokenStore(_BaseStore):
         return records
 
     def _no_duplicates(self, pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out = dict(pairs)
-        if len(out) != len(pairs):
-            raise self._fail("has an object with a duplicate key")
-        return out
+        try:
+            return no_duplicates(pairs)
+        except ValueError:
+            raise self._fail("has an object with a duplicate key") from None
 
     def _record(self, n: int, item: Any) -> _Record:
         where = f"entry {n}"
@@ -343,15 +374,12 @@ class FileTokenStore(_BaseStore):
     def _time(self, where: str, key: str, value: Any) -> datetime | None:
         if value is None:
             return None
-        problem = self._fail(f"{where}: {key} must be a time with an offset, or null")
-        if not isinstance(value, str):
-            raise problem
-        try:
-            when = datetime.fromisoformat(value)
-        except ValueError:
-            raise problem from None
-        if when.tzinfo is None:
-            raise problem
+        when = None
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                when = datetime.fromisoformat(value)
+        if when is None or when.tzinfo is None:
+            raise self._fail(f"{where}: {key} must be a time with an offset, or null")
         return when
 
     def _update(self, change: Callable[[_Records], bool]) -> bool:

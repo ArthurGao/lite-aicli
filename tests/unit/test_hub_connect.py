@@ -948,3 +948,89 @@ def decode_body(text: str) -> str:
     frame = decode(text)
     assert isinstance(frame, Request)
     return frame.body
+
+
+# ---- the per-upstream slots a connection holds (admission against max_concurrency) -------------
+
+
+def test_reserve_admits_up_to_the_limit_per_upstream_and_release_frees_one_once() -> None:
+    conn = Connection(MemSocket(), account="alice", hello=HELLO_ALICE, still_valid=Validity())
+    first = conn.reserve("a", 2)
+    second = conn.reserve("a", 2)
+    assert first is not None and second is not None
+    assert conn.reserve("a", 2) is None
+    other = conn.reserve("b", 1)  # another upstream counts on its own
+    assert other is not None and conn.reserve("b", 1) is None
+    first.release()
+    first.release()  # a second release frees nothing more
+    third = conn.reserve("a", 2)
+    assert third is not None
+    assert conn.reserve("a", 2) is None
+    with second:
+        pass
+    assert conn.reserve("a", 2) is not None
+
+
+# ---- the websockets DEBUG filter: which records are websockets' own ----------------------------
+
+
+def test_the_websockets_filter_matches_its_package_directory_only(tmp_path: Path) -> None:
+    root = tmp_path / "websockets"
+    (root / "asyncio").mkdir(parents=True)
+    sibling = tmp_path / "websockets_x"
+    sibling.mkdir()
+    quiet = hub_connect._NoWebsocketsDebug()
+    quiet._root = str(root.resolve())
+
+    def kept(pathname: Path, level: int = logging.DEBUG) -> bool:
+        record = logging.LogRecord("uvicorn.error", level, str(pathname), 1, "m", None, None)
+        return quiet.filter(record)
+
+    assert kept(root / "asyncio" / "server.py") is False
+    assert kept(root / "server.py") is False
+    assert kept(sibling / "server.py") is True  # a name that only starts like the package
+    assert kept(tmp_path / "app.py") is True
+    assert kept(root / "server.py", logging.INFO) is True
+
+
+def test_the_websockets_filter_decides_each_pathname_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "websockets"
+    root.mkdir()
+    quiet = hub_connect._NoWebsocketsDebug()
+    quiet._root = str(root.resolve())
+    record = logging.LogRecord(
+        "uvicorn.error", logging.DEBUG, str(root / "x.py"), 1, "m", None, None
+    )
+    assert quiet.filter(record) is False
+    resolved: list[Path] = []
+    real = Path.resolve
+
+    def counting(self: Path, strict: bool = False) -> Path:
+        resolved.append(self)
+        return real(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", counting)
+    assert [quiet.filter(record) for _ in range(3)] == [False, False, False]
+    assert resolved == []
+
+
+async def test_reading_along_frees_each_chunks_bytes_so_a_long_reply_is_never_cut() -> None:
+    clock = FakeClock()
+    conn, sock, run = mem_connection("alice", clock)
+    handle = await conn.request(request())
+    piece = "é" * (MAX_CHUNK // 2)  # two UTF-8 bytes each: MAX_CHUNK bytes, half as many chars
+    sock.push(Head(handle.id, 200, JSON))
+    await until(lambda: handle.buffered == 0 and bool(handle._items))
+    assert await handle.next() == Head(handle.id, 200, JSON)
+    for _ in range(2 * QUEUE_BYTES // MAX_CHUNK):  # twice the buffer, read as it comes
+        sock.push(Chunk(handle.id, piece))
+        await until(lambda: handle.buffered == MAX_CHUNK)
+        assert await handle.next() == Chunk(handle.id, piece)
+        assert handle.buffered == 0
+    sock.push(End(handle.id))
+    assert await handle.next() == End(handle.id)
+    assert not conn.closed
+    await conn.close(1001, "test over")
+    await run

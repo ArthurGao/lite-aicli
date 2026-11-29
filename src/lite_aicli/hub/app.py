@@ -20,8 +20,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from lite_aicli.common import check_bind, error_body
 from lite_aicli.hub.connect import connect_route
-from lite_aicli.hub.facade import DEFAULT_HEAD_TIMEOUT_S, Facade, error_body
+from lite_aicli.hub.facade import DEFAULT_HEAD_TIMEOUT_S, Facade
 from lite_aicli.hub.registry import DEFAULT_PING_S, Registry
 from lite_aicli.hub.tokens import FileTokenStore, TokenStore
 from lite_aicli.protocol import MAX_FRAME
@@ -36,7 +37,6 @@ ASGIApp = Callable[
 ]
 
 DEFAULT_PORT = 8760
-LOOPBACK_HOSTS = ("127.0.0.1", "::1")  # literals only: a name may resolve anywhere
 MIN_FACADE_KEY = 32  # characters `hub serve` asks of LITEAICLI_FACADE_KEY
 
 
@@ -52,11 +52,8 @@ class Hub:
         ping_s: int = DEFAULT_PING_S,
         head_timeout_s: float = DEFAULT_HEAD_TIMEOUT_S,
     ) -> None:
-        if isinstance(ping_s, bool) or not isinstance(ping_s, int) or not 1 <= ping_s <= 3600:
-            raise ValueError("ping_s must be 1 to 3600")
         self.registry = Registry()
-        self._tokens = tokens
-        self._ping_s = ping_s
+        self._connect = connect_route(self.registry, tokens, ping_s=ping_s)  # checks ping_s
         self._facade = Facade(
             self.registry,
             facade_key,
@@ -69,7 +66,7 @@ class Hub:
         `GET /a/{account}/v1/models`; any other path or method is an OpenAI-shaped 404 / 405."""
         app = Starlette(
             routes=[
-                connect_route(self.registry, self._tokens, ping_s=self._ping_s),
+                self._connect,
                 Route(
                     "/a/{account}/v1/chat/completions",
                     _AsgiEndpoint(self._facade.chat),
@@ -111,10 +108,7 @@ def check_serve(host: str, port: int, facade_key: str | None) -> str:
     """The facade key once `hub serve`'s inputs are acceptable; ValueError (no secret in it)
     otherwise: a host other than 127.0.0.1 or ::1, a port outside 1..65535, a missing key or one
     shorter than `MIN_FACADE_KEY` characters."""
-    if host not in LOOPBACK_HOSTS:
-        raise ValueError(f"hub serve binds loopback only ({', '.join(LOOPBACK_HOSTS)})")
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("the port must be in 1..65535")
+    check_bind(host, port, "hub serve")
     if not facade_key:
         raise ValueError("LITEAICLI_FACADE_KEY is not set: hub serve needs a facade key")
     if len(facade_key) < MIN_FACADE_KEY:

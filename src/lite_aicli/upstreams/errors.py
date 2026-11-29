@@ -1,16 +1,28 @@
 """Errors that leave the upstream layer (standard library only).
 
-Messages never carry prompt, reply or upstream text.
+Messages never carry prompt, reply or upstream text. `code` is the protocol's error code a
+connector sends for the error (design §4.3); None for one the protocol has no code for.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from lite_aicli.common import error_body
 
-def error_body(message: str, type: str) -> dict[str, Any]:
-    """The OpenAI-shaped error body every entrance answers with."""
-    return {"error": {"message": message, "type": type, "param": None, "code": None}}
+__all__ = [
+    "AicliError",
+    "BadRequest",
+    "Busy",
+    "ConfigError",
+    "ModelNotAllowed",
+    "OverLimit",
+    "UnsupportedFeature",
+    "UpstreamLost",
+    "UpstreamUnreachable",
+    "UsageUnavailable",
+    "error_body",
+]
 
 
 class AicliError(Exception):
@@ -18,6 +30,7 @@ class AicliError(Exception):
 
     status: int = 500
     type: str = "liteaicli_error"
+    code: str | None = None
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -28,37 +41,37 @@ class AicliError(Exception):
 
 
 class BadRequest(AicliError):
-    status, type = 400, "invalid_request_error"
+    status, type, code = 400, "invalid_request_error", "bad_request"
 
 
 class ModelNotAllowed(AicliError):
-    status, type = 400, "liteaicli_model_not_allowed"
+    status, type, code = 400, "liteaicli_model_not_allowed", "model_not_allowed"
 
 
 class UnsupportedFeature(AicliError):
-    status, type = 400, "liteaicli_unsupported_feature"
+    status, type, code = 400, "liteaicli_unsupported_feature", "unsupported_feature"
 
 
 class Busy(AicliError):
-    status, type = 429, "liteaicli_busy"
+    status, type, code = 429, "liteaicli_busy", "busy"
 
 
 class OverLimit(AicliError):
-    status, type = 429, "liteaicli_over_limit"
+    status, type, code = 429, "liteaicli_over_limit", "over_limit"
 
 
 class UsageUnavailable(AicliError):
     """The day's usage could not be counted, so the request is not run."""
 
-    status, type = 503, "liteaicli_usage_unavailable"
+    status, type, code = 503, "liteaicli_usage_unavailable", "usage_unavailable"
 
 
 class UpstreamUnreachable(AicliError):
-    status, type = 502, "liteaicli_upstream_unreachable"
+    status, type, code = 502, "liteaicli_upstream_unreachable", "upstream_unreachable"
 
 
 class UpstreamLost(AicliError):
-    status, type = 502, "liteaicli_upstream_lost"
+    status, type, code = 502, "liteaicli_upstream_lost", "upstream_lost"
 
 
 class ConfigError(Exception):

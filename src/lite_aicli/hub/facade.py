@@ -40,15 +40,30 @@ import ipaddress
 import json
 import logging
 import math
-import re
-import weakref
-from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import anyio
 
+from lite_aicli.common import (
+    BodyTooLarge,
+    Receive,
+    Scope,
+    Send,
+    add_filter_once,
+    error_body,
+    header_values,
+    is_json,
+    receive_body,
+    send_json,
+    watch_disconnect,
+)
 from lite_aicli.hub.registry import Connection, HubRequestError, Registry, RequestHandle
 from lite_aicli.protocol import (
+    ACCOUNT,
+    NESTED_READ_KEYS,
+    READ_KEYS,
+    UPSTREAM_NAME,
     Chunk,
     End,
     Error,
@@ -57,14 +72,13 @@ from lite_aicli.protocol import (
     ProtocolError,
     Request,
     UpstreamInfo,
+    ambiguous_key,
+    finite_float,
+    refuse_constant,
+    reply_header_allowed,
 )
 
 _log = logging.getLogger(__name__)
-
-Scope = MutableMapping[str, Any]
-Message = MutableMapping[str, Any]
-Receive = Callable[[], Awaitable[Message]]
-Send = Callable[[Message], Awaitable[None]]
 
 MAX_BODY_BYTES = 8 * 1024 * 1024
 BODY_TIMEOUT_S = 30.0  # the whole request body must arrive within this
@@ -72,69 +86,79 @@ DEFAULT_HEAD_TIMEOUT_S = 300.0
 CHAT_PATH = "/v1/chat/completions"
 UPSTREAM_HEADER = b"x-liteaicli-upstream"
 
-ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
-_UPSTREAM_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
-
 _FORWARDING = frozenset({b"forwarded", b"x-real-ip", b"via", b"origin"})
 _FORWARDING_PREFIX = b"x-forwarded-"
 
-# The reply headers a head may carry to the host (as the connector's allowlist, design §5.3);
-# anything else, the hub's own `x-liteaicli-*` names among them, is dropped.
-_REPLY_HEADERS = frozenset({"content-type", "retry-after", "x-liteaicli-ignored-params"})
-_REPLY_PREFIX = "x-llmgw-"
-
-# Keys the hub or the connector reads, at the top level and inside two of its objects: a key equal
-# to one of these after casefold() but not exactly it would mean different things to different
-# JSON readers, so it is refused, as is a repeated key in those objects.
-_READ_KEYS = ("model", "tools", "stream", "stream_options", "response_format", "messages")
-_NESTED_READ_KEYS = {"response_format": ("type",), "stream_options": ("include_usage",)}
-
 _INVALID = "invalid_request_error"
 
-# The hub's own answer to each `error` frame code before a head: (status, type, message). The
-# frame's own status, type and message are never used (a stolen-token connector must not choose
-# what the host sees); design §6.3, and for the codes it does not list, the library's statuses.
-_ERRORS: dict[str, tuple[int, str, str]] = {
-    "busy": (429, "liteaicli_busy", "the upstream is busy; retry shortly"),
-    "over_limit": (429, "liteaicli_over_limit", "a daily limit of this account is reached"),
+# The hub's answer to each code, before a head: (status, type, message, Retry-After). For an
+# `error` frame the frame's own status, type and message are never used (a stolen-token connector
+# must not choose what the host sees); design §6.3, and for the codes it does not list, the
+# library's statuses. The last four rows are the hub's own failures (`HubRequestError`).
+_ANSWERS: dict[str, tuple[int, str, str, str | None]] = {
+    "busy": (429, "liteaicli_busy", "the upstream is busy; retry shortly", "1"),
+    "over_limit": (429, "liteaicli_over_limit", "a daily limit of this account is reached", None),
     "upstream_unreachable": (
         502,
         "liteaicli_upstream_unreachable",
         "the connector could not reach its upstream",
+        None,
     ),
-    "not_allowed": (502, "liteaicli_not_allowed", "the connector does not allow this request"),
-    "upstream_unknown": (502, "liteaicli_upstream_unknown", "the connector has no such upstream"),
-    "unsupported_body": (502, "liteaicli_unsupported_body", "the upstream's reply is not text"),
-    "protocol": (502, "liteaicli_protocol", "the connector broke the protocol"),
-    "bad_request": (400, "liteaicli_bad_request", "the connector refused the request as invalid"),
-    "model_not_allowed": (400, "liteaicli_model_not_allowed", "the requested model is not allowed"),
+    "not_allowed": (
+        502,
+        "liteaicli_not_allowed",
+        "the connector does not allow this request",
+        None,
+    ),
+    "upstream_unknown": (
+        502,
+        "liteaicli_upstream_unknown",
+        "the connector has no such upstream",
+        None,
+    ),
+    "unsupported_body": (
+        502,
+        "liteaicli_unsupported_body",
+        "the upstream's reply is not text",
+        None,
+    ),
+    "protocol": (502, "liteaicli_protocol", "the connector broke the protocol", None),
+    "bad_request": (
+        400,
+        "liteaicli_bad_request",
+        "the connector refused the request as invalid",
+        None,
+    ),
+    "model_not_allowed": (
+        400,
+        "liteaicli_model_not_allowed",
+        "the requested model is not allowed",
+        None,
+    ),
     "unsupported_feature": (
         400,
         "liteaicli_unsupported_feature",
         "the upstream does not support a feature the request uses",
+        None,
     ),
     "usage_unavailable": (
         503,
         "liteaicli_usage_unavailable",
         "the connector could not record usage",
+        None,
     ),
-    "upstream_error": (502, "liteaicli_upstream_error", "the upstream failed"),
-    "upstream_lost": (502, "liteaicli_upstream_lost", "the connector lost its upstream"),
-}
-_RETRY_AFTER = {"busy": ((b"retry-after", b"1"),)}
-_BODILESS = (204, 304)
-
-# The hub's own failures before a head: (status, type, message).
-_FAILURES: dict[str, tuple[int, str, str]] = {
+    "upstream_error": (502, "liteaicli_upstream_error", "the upstream failed", None),
+    "upstream_lost": (502, "liteaicli_upstream_lost", "the connector lost its upstream", None),
     "connector_offline": (
         503,
         "liteaicli_connector_offline",
         "no connector is online for this account",
+        None,
     ),
-    "connector_lost": (502, "liteaicli_connector_lost", "the connector went away"),
-    "protocol": (502, "liteaicli_protocol", "the connector broke the protocol"),
-    "slow_consumer": (502, "liteaicli_connector_lost", "the reply was cut"),
+    "connector_lost": (502, "liteaicli_connector_lost", "the connector went away", None),
+    "slow_consumer": (502, "liteaicli_connector_lost", "the reply was cut", None),
 }
+_BODILESS = (204, 304)
 
 
 class ReplyCut(Exception):
@@ -155,10 +179,7 @@ _DROP_CUT_REPLIES = _DropCutReplies()
 
 
 def quiet_cut_replies() -> None:
-    # A logger's filters survive uvicorn's dictConfig (it replaces handlers, adds filters only).
-    logger = logging.getLogger("uvicorn.error")
-    if _DROP_CUT_REPLIES not in logger.filters:
-        logger.addFilter(_DROP_CUT_REPLIES)
+    add_filter_once(logging.getLogger("uvicorn.error"), _DROP_CUT_REPLIES)
 
 
 class _Refused(Exception):
@@ -178,30 +199,22 @@ class _Refused(Exception):
         self.extra = extra
 
 
-def error_body(message: str, type_: str) -> dict[str, Any]:
-    """The OpenAI-shaped error body every facade error has."""
-    return {"error": {"message": message, "type": type_, "param": None, "code": None}}
-
-
-async def _send_json(
-    send: Send, status: int, payload: Any, extra: Iterable[tuple[bytes, bytes]] = ()
-) -> None:
-    data = json.dumps(payload).encode()
-    headers = [
-        (b"content-type", b"application/json"),
-        (b"content-length", str(len(data)).encode()),
-        *extra,
-    ]
-    await send({"type": "http.response.start", "status": status, "headers": headers})
-    await send({"type": "http.response.body", "body": data, "more_body": False})
+def _refused(code: str) -> _Refused:
+    """The hub's answer to `code` (an `error` frame's or its own); an unknown code is
+    `upstream_error`."""
+    status, type_, message, retry_after = _ANSWERS.get(code, _ANSWERS["upstream_error"])
+    extra = ((b"retry-after", retry_after.encode()),) if retry_after is not None else ()
+    return _Refused(status, message, type_, extra)
 
 
 async def _send_refusal(send: Send, refusal: _Refused) -> None:
-    await _send_json(send, refusal.status, error_body(refusal.message, refusal.type), refusal.extra)
+    await send_json(send, refusal.status, error_body(refusal.message, refusal.type), refusal.extra)
 
 
-def _values(scope: Scope, name: bytes) -> list[bytes]:
-    return [v for k, v in scope["headers"] if k.lower() == name]
+async def _answer_failure(send: Send, exc: HubRequestError) -> None:
+    """A request that failed before its head: `cancelled` (the host went away) sends nothing."""
+    if exc.code != "cancelled":
+        await _send_refusal(send, _refused(exc.code))
 
 
 def parse_peers(peers: Iterable[str]) -> frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address]:
@@ -238,10 +251,6 @@ class Facade:
         self._key = facade_key.encode("utf-8")
         self._peers = parse_peers(facade_peers)
         self._head_timeout_s = float(head_timeout_s)
-        # Requests in flight per upstream of each live connection (admission, max_concurrency).
-        self._slots: weakref.WeakKeyDictionary[Connection, dict[str, int]] = (
-            weakref.WeakKeyDictionary()
-        )
         quiet_cut_replies()
 
     # -- guards --
@@ -272,7 +281,7 @@ class Facade:
         return address.is_loopback or address in self._peers
 
     def _authorized(self, scope: Scope) -> bool:
-        values = _values(scope, b"authorization")
+        values = header_values(scope, b"authorization")
         if len(values) != 1:
             return False
         scheme, sep, given = values[0].partition(b" ")
@@ -283,7 +292,7 @@ class Facade:
     def _live(self, account: str) -> Connection:
         conn = self._registry.get(account)
         if conn is None:
-            raise _failure("connector_offline")
+            raise _refused("connector_offline")
         return conn
 
     # -- GET /a/{account}/v1/models --
@@ -293,7 +302,7 @@ class Facade:
             account = self._guard(scope)
             conn = self._live(account)
             if not await conn.still_valid():  # a revoke since the last ping tick
-                raise _failure("connector_offline")
+                raise _refused("connector_offline")
         except _Refused as refusal:
             await _send_refusal(send, refusal)
             return
@@ -302,7 +311,7 @@ class Facade:
             for up in conn.hello.upstreams
             for model in up.models
         ]
-        await _send_json(send, 200, {"object": "list", "data": data})
+        await send_json(send, 200, {"object": "list", "data": data})
 
     # -- POST /a/{account}/v1/chat/completions --
 
@@ -313,48 +322,44 @@ class Facade:
             if body is None:  # the host went away while sending
                 return
             text, parsed = _parse(body)
+            del body
             named = _upstream_header(scope)
             conn = self._live(account)
             upstream = _choose(conn.hello, parsed, named)
             _check_features(upstream, parsed)
-            slots = self._slots.setdefault(conn, {})
-            if slots.get(upstream.name, 0) >= upstream.max_concurrency:
-                raise _Refused(429, _ERRORS["busy"][2], "liteaicli_busy", _RETRY_AFTER["busy"])
+            del parsed
+            # Held from admission until the exchange is over, whatever ends it.
+            slot = conn.reserve(upstream.name, upstream.max_concurrency)
+            if slot is None:
+                raise _refused("busy")
         except _Refused as refusal:
             await _send_refusal(send, refusal)
             return
-        # Held from admission until the exchange is over, whatever ends it.
-        slots[upstream.name] = slots.get(upstream.name, 0) + 1
-        frame = Request(
-            "r", named, "POST", CHAT_PATH, (("content-type", "application/json"),), text
-        )
-        del body, text, parsed
         added = (
             (b"x-liteaicli-account", account.encode()),
             (b"x-liteaicli-upstream", upstream.name.encode()),
             (b"x-liteaicli-connector", conn.hello.connector.encode()),
         )
-        try:
-            await _Exchange(conn, account, frame, added, self._head_timeout_s).run(receive, send)
-        finally:
-            slots[upstream.name] -= 1
-
-
-def _failure(code: str) -> _Refused:
-    status, type_, message = _FAILURES[code]
-    return _Refused(status, message, type_)
-
-
-class _TooLarge(Exception):
-    pass
+        with slot:
+            # The frame is built inline: only the exchange holds it, and only until it is sent.
+            exchange = _Exchange(
+                conn,
+                account,
+                Request(
+                    "r", named, "POST", CHAT_PATH, (("content-type", "application/json"),), text
+                ),
+                added,
+                self._head_timeout_s,
+            )
+            del text
+            await exchange.run(receive, send)
 
 
 async def _read_body(scope: Scope, receive: Receive) -> bytes | None:
     """The whole body, or None on a disconnect; `_Refused` for 415, 400, 413 or 408."""
-    types = _values(scope, b"content-type")
-    if len(types) != 1 or types[0].split(b";", 1)[0].strip().lower() != b"application/json":
+    if not is_json(scope):
         raise _Refused(415, "the request body must be application/json")
-    lengths = _values(scope, b"content-length")
+    lengths = header_values(scope, b"content-length")
     try:
         declared = [int(v) for v in lengths]
     except ValueError:
@@ -365,58 +370,43 @@ async def _read_body(scope: Scope, receive: Receive) -> bytes | None:
         raise _Refused(413, "the request body is larger than 8 MiB")
     try:
         with anyio.fail_after(BODY_TIMEOUT_S):
-            return await _receive_body(receive)
-    except _TooLarge:
+            return await receive_body(receive, MAX_BODY_BYTES)
+    except BodyTooLarge:
         raise _Refused(413, "the request body is larger than 8 MiB") from None
     except TimeoutError:
         raise _Refused(408, "the request body did not arrive in time") from None
 
 
-async def _receive_body(receive: Receive) -> bytes | None:
-    parts: list[bytes] = []
-    size = 0
-    while True:
-        message = await receive()
-        if message["type"] == "http.disconnect":
-            return None
-        part: bytes = message.get("body", b"")
-        size += len(part)
-        if size > MAX_BODY_BYTES:
-            raise _TooLarge
-        parts.append(part)
-        if not message.get("more_body", False):
-            return b"".join(parts)
-
-
-def _refuse_constant(name: str) -> Any:
-    raise ValueError("not JSON")
-
-
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):  # 1e999 overflows to infinity
-        raise ValueError("not a finite number")
-    return value
-
-
-def _ambiguous(pairs: list[tuple[str, Any]], read: tuple[str, ...]) -> bool:
-    if len({k for k, _ in pairs}) != len(pairs):
-        return True
-    folded = {k.casefold(): k for k in read}
-    return any(folded.get(k.casefold(), k) != k for k, _ in pairs)
+# Every key a read key could be confused with after casefold(); an object's other keys need no note.
+_FOLDED_READ = frozenset(
+    k.casefold() for k in (*READ_KEYS, *(k for ks in NESTED_READ_KEYS.values() for k in ks))
+)
+_EXACT_READ = frozenset((*READ_KEYS, *(k for ks in NESTED_READ_KEYS.values() for k in ks)))
 
 
 def _parse(body: bytes) -> tuple[str, dict[str, Any]]:
     """The body as text and as a JSON object whose read keys are unique and unambiguous."""
-    pairs_of: dict[int, list[tuple[str, Any]]] = {}  # id of each parsed object -> its pairs
+    # Per parsed object that needs one, by id: (the object, whether a key repeats, its keys that
+    # are a case variant of a read key). Only those objects are kept alive here, so their ids
+    # stay theirs; every other object needs no note.
+    notes: dict[int, tuple[dict[str, Any], bool, tuple[str, ...]]] = {}
 
     def pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         obj = dict(pairs)
-        pairs_of[id(obj)] = pairs  # the objects looked up stay alive, so their ids stay theirs
+        repeats = len(obj) != len(pairs)
+        variants = tuple(k for k in obj if k not in _EXACT_READ and k.casefold() in _FOLDED_READ)
+        if repeats or variants:
+            notes[id(obj)] = (obj, repeats, variants)
         return obj
 
+    def ambiguous(obj: dict[str, Any], read: tuple[str, ...]) -> bool:
+        note = notes.get(id(obj))
+        if note is None or note[0] is not obj:
+            return False
+        return note[1] or ambiguous_key(note[2], read) is not None
+
     decoder = json.JSONDecoder(
-        object_pairs_hook=pairs_hook, parse_constant=_refuse_constant, parse_float=_finite_float
+        object_pairs_hook=pairs_hook, parse_constant=refuse_constant, parse_float=finite_float
     )
     try:
         text = body.decode("utf-8")
@@ -425,11 +415,11 @@ def _parse(body: bytes) -> tuple[str, dict[str, Any]]:
         raise _Refused(400, "the request body is not valid JSON") from None
     if not isinstance(parsed, dict):
         raise _Refused(400, "the request body must be a JSON object")
-    if _ambiguous(pairs_of[id(parsed)], _READ_KEYS):
+    if ambiguous(parsed, READ_KEYS):
         raise _Refused(400, "the request body repeats a top-level key or varies one in case")
-    for field, read in _NESTED_READ_KEYS.items():
+    for field, read in NESTED_READ_KEYS.items():
         value = parsed.get(field)
-        if isinstance(value, dict) and _ambiguous(pairs_of[id(value)], read):
+        if isinstance(value, dict) and ambiguous(value, read):
             raise _Refused(400, "the request body repeats a key or varies one in case")
     if not isinstance(parsed.get("model"), str):
         raise _Refused(400, "the request body must name a model as a string")
@@ -437,13 +427,13 @@ def _parse(body: bytes) -> tuple[str, dict[str, Any]]:
 
 
 def _upstream_header(scope: Scope) -> str | None:
-    values = _values(scope, UPSTREAM_HEADER)
+    values = header_values(scope, UPSTREAM_HEADER)
     if not values:
         return None
     if len(values) > 1:
         raise _Refused(400, "the X-LiteAICLI-Upstream header is repeated")
     name = values[0].decode("latin-1")
-    if _UPSTREAM_NAME.fullmatch(name) is None:
+    if UPSTREAM_NAME.fullmatch(name) is None:
         raise _Refused(400, "the X-LiteAICLI-Upstream header is not an upstream name")
     return name
 
@@ -496,11 +486,10 @@ def _check_features(up: UpstreamInfo, parsed: Mapping[str, Any]) -> None:
 def _reply_headers(head: Head) -> list[tuple[bytes, bytes]]:
     headers: list[tuple[bytes, bytes]] = []
     for name, value in head.headers:
-        lower = name.lower()
-        if lower not in _REPLY_HEADERS and not lower.startswith(_REPLY_PREFIX):
+        if not reply_header_allowed(name):
             continue
         try:
-            headers.append((lower.encode("latin-1"), value.encode("latin-1")))
+            headers.append((name.lower().encode("latin-1"), value.encode("latin-1")))
         except UnicodeEncodeError:
             continue
     return headers
@@ -528,7 +517,7 @@ class _Exchange:
     async def run(self, receive: Receive, send: Send) -> None:
         try:
             async with anyio.create_task_group() as tg:
-                tg.start_soon(_watch_disconnect, receive, tg.cancel_scope)
+                tg.start_soon(watch_disconnect, receive, tg.cancel_scope)
                 try:
                     await self._serve(send)
                 finally:
@@ -547,7 +536,7 @@ class _Exchange:
         try:
             self._handle = await self._conn.request(frame)
         except HubRequestError as exc:
-            await _send_refusal(send, _failure(exc.code))
+            await _answer_failure(send, exc)
             return
         except ProtocolError:  # the body cannot travel in one frame (escaping made it too large)
             await _send_refusal(send, _Refused(413, "the request body is too large to forward"))
@@ -563,26 +552,25 @@ class _Exchange:
             )
             return
         except HubRequestError as exc:
-            if exc.code != "cancelled":
-                await _send_refusal(send, _failure(exc.code))
-            return
-        if isinstance(first, Error):
-            await _send_refusal(send, _error_refusal(first))
+            await _answer_failure(send, exc)
             return
         if not isinstance(first, Head) or first.status < 200:  # no informational heads
-            await _send_refusal(send, _failure("protocol"))
+            await _send_refusal(send, _refuse_for(first))
             return  # `run` cancels the request on the way out
         if first.status in _BODILESS:
             await self._bodiless(handle, first, send)
             return
+        await self._start(first, send)
+        self._cut = await _pump(handle, send)
+
+    async def _start(self, head: Head, send: Send) -> None:
         await send(
             {
                 "type": "http.response.start",
-                "status": first.status,
-                "headers": [*_reply_headers(first), *self._added],
+                "status": head.status,
+                "headers": [*_reply_headers(head), *self._added],
             }
         )
-        self._cut = await _pump(handle, send)
 
     async def _bodiless(self, handle: RequestHandle, head: Head, send: Send) -> None:
         """A 204 or 304 reply: held until its end, so chunk data (which the status forbids)
@@ -591,29 +579,22 @@ class _Exchange:
             try:
                 item = await handle.next()
             except HubRequestError as exc:
-                if exc.code != "cancelled":
-                    await _send_refusal(send, _failure(exc.code))
+                await _answer_failure(send, exc)
                 return
             if isinstance(item, Chunk) and not item.data:
                 continue
             if not isinstance(item, End):
-                refusal = _error_refusal(item) if isinstance(item, Error) else None
-                await _send_refusal(send, refusal or _failure("protocol"))
+                await _send_refusal(send, _refuse_for(item))
                 return
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": head.status,
-                    "headers": [*_reply_headers(head), *self._added],
-                }
-            )
+            await self._start(head, send)
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
 
-def _error_refusal(frame: Error) -> _Refused:
-    status, type_, message = _ERRORS.get(frame.code, _ERRORS["upstream_error"])
-    return _Refused(status, message, type_, _RETRY_AFTER.get(frame.code, ()))
+def _refuse_for(item: Head | Chunk | End | Error) -> _Refused:
+    """The answer to a reply item that cannot start or end the reply: an `error` frame's code,
+    anything else `protocol`."""
+    return _refused(item.code if isinstance(item, Error) else "protocol")
 
 
 async def _pump(handle: RequestHandle, send: Send) -> str | None:
@@ -656,9 +637,3 @@ async def _pump(handle: RequestHandle, send: Send) -> str | None:
         cut.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await cut
-
-
-async def _watch_disconnect(receive: Receive, scope: anyio.CancelScope) -> None:
-    while (await receive())["type"] != "http.disconnect":
-        pass
-    scope.cancel()

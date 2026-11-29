@@ -36,3 +36,21 @@ def test_base_class_defaults() -> None:
 def test_config_error_carries_its_key() -> None:
     assert errors.ConfigError("m", key="a.b").key == "a.b"
     assert errors.ConfigError("m").key is None
+
+
+def test_each_library_error_carries_the_protocol_code_a_connector_sends() -> None:
+    from lite_aicli.protocol import ERROR_CODES
+
+    codes = {cls: cls.code for cls, _, _ in CASES}
+    assert codes == {
+        errors.BadRequest: "bad_request",
+        errors.ModelNotAllowed: "model_not_allowed",
+        errors.UnsupportedFeature: "unsupported_feature",
+        errors.Busy: "busy",
+        errors.OverLimit: "over_limit",
+        errors.UsageUnavailable: "usage_unavailable",
+        errors.UpstreamUnreachable: "upstream_unreachable",
+        errors.UpstreamLost: "upstream_lost",
+    }
+    assert set(codes.values()) <= ERROR_CODES
+    assert errors.AicliError.code is None  # no code: the connector sends upstream_error

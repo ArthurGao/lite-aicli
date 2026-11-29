@@ -14,7 +14,6 @@ from lite_aicli.protocol import (
     MAX_BODY,
     MAX_CHUNK,
     MAX_FRAME,
-    STOP_CODES,
     SUBPROTOCOL,
     Cancel,
     Chunk,
@@ -86,7 +85,6 @@ def test_constants() -> None:
         4426,
         4001,
     )
-    assert STOP_CODES == frozenset({4401, 4426, 4001})
     assert ERROR_CODES == frozenset(
         {
             "upstream_unknown",
@@ -607,3 +605,236 @@ def test_encode_inherits_the_rules() -> None:
     ):
         with pytest.raises(ProtocolError):
             encode(frame)
+
+
+# ---- shared rules (simplify close-out of A0-A3) -------------------------------------------------
+
+
+def test_websocket_close_codes_both_sides_use() -> None:
+    from lite_aicli.protocol import CLOSE_GOING_AWAY, CLOSE_INTERNAL, CLOSE_TOO_BIG
+
+    assert (CLOSE_GOING_AWAY, CLOSE_TOO_BIG, CLOSE_INTERNAL) == (1001, 1009, 1011)
+
+
+def test_strict_json_hooks_refuse_constants_overflow_and_duplicates() -> None:
+    from lite_aicli.protocol import finite_float, no_duplicates, refuse_constant
+
+    with pytest.raises(ValueError, match="NaN is not JSON"):
+        refuse_constant("NaN")
+    assert finite_float("1.5e3") == 1500.0
+    with pytest.raises(ValueError, match="not a finite number"):
+        finite_float("1e999")
+    assert no_duplicates([("a", 1), ("b", 2)]) == {"a": 1, "b": 2}
+    with pytest.raises(ValueError, match="duplicate key"):
+        no_duplicates([("a", 1), ("a", 2)])
+
+
+@pytest.mark.parametrize(
+    ("keys", "read", "want"),
+    [
+        (["model", "messages"], ("model", "messages"), None),
+        (["Model"], ("model",), "model"),
+        (["temperature", "MODEL"], ("model", "stream"), "model"),
+        (["Type"], ("model",), None),  # not a key of this object's read set
+        (["\u017ftream"], ("stream",), "stream"),  # long s: casefold() makes it "stream"
+        ([], ("model",), None),
+    ],
+)
+def test_ambiguous_key_names_the_read_key_a_case_variant_shadows(
+    keys: list[str], read: tuple[str, ...], want: str | None
+) -> None:
+    from lite_aicli.protocol import ambiguous_key
+
+    assert ambiguous_key(keys, read) == want
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "carried"),
+    [
+        ("content-type", "application/json", True),
+        ("x-llmgw-route", "a\tb", True),
+        ("bad name", "v", False),
+        ("x" * 65, "v", False),
+        ("content-length", "3", False),  # hop-by-hop and framing names never travel
+        ("Transfer-Encoding", "chunked", False),
+        ("x-a", "v" * 4096, True),
+        ("x-a", "v" * 4097, False),
+        ("x-a", "line\nbreak", False),
+        ("x-a", "del\x7f", False),
+        ("x-a", "lone\ud800", False),
+        ("x-a", "ünïcode", True),
+    ],
+)
+def test_header_carried_matches_what_decode_accepts_for_one_header(
+    name: str, value: str, carried: bool
+) -> None:
+    from lite_aicli.protocol import header_carried
+
+    assert header_carried(name, value) is carried
+    text = json.dumps({"t": "head", "id": "r", "status": 200, "headers": {name: value}})
+    try:
+        decode(text)
+    except ProtocolError:
+        accepted = False
+    else:
+        accepted = True
+    assert accepted is carried
+
+
+def test_the_reply_header_allowlist_lives_in_the_protocol() -> None:
+    from lite_aicli.protocol import IGNORED_HEADER, REPLY_HEADERS, reply_header_allowed
+    from lite_aicli.upstreams import base
+
+    assert REPLY_HEADERS == frozenset({"content-type", "retry-after", IGNORED_HEADER})
+    assert IGNORED_HEADER == "x-liteaicli-ignored-params"
+    assert [reply_header_allowed(n) for n in ("Content-Type", "X-LLMGW-Cost", "x-liteaicli-a")] == [
+        True,
+        True,
+        False,
+    ]
+    assert base.reply_header_allowed is reply_header_allowed
+    assert base.REPLY_HEADERS is REPLY_HEADERS
+
+
+def test_an_oversize_frame_is_frame_too_big_a_protocol_error() -> None:
+    from lite_aicli.protocol import FrameTooBig
+
+    with pytest.raises(FrameTooBig) as raised:
+        decode("x" * (MAX_FRAME + 1))
+    assert isinstance(raised.value, ProtocolError) and raised.value.frame_id is None
+    # Counted in UTF-8 bytes, a lone surrogate as three (as the hub always counted it).
+    with pytest.raises(FrameTooBig):
+        decode("é" * (MAX_FRAME // 2 + 1))
+    with pytest.raises(FrameTooBig):
+        decode("\ud800" * (MAX_FRAME // 3 + 1))
+    # At the limit it is not too big: it fails as the JSON it is not.
+    with pytest.raises(ProtocolError) as at_limit:
+        decode("x" * MAX_FRAME)
+    assert not isinstance(at_limit.value, FrameTooBig)
+    with pytest.raises(ProtocolError, match="not valid UTF-8") as lone:
+        decode('{"t":"ping","x":"\ud800"}')
+    assert not isinstance(lone.value, FrameTooBig)
+
+
+# Reference versions of the codec's fast paths: what they were before them.
+
+
+def _ref_over(text: str, limit: int) -> bool:
+    return len(text.encode("utf-8", "surrogatepass")) > limit
+
+
+def _ref_has_surrogate(root: Any) -> bool:
+    stack = [root]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+def _ref_split(data: str, limit: int) -> list[str]:
+    raw = data.encode("utf-8")
+    parts: list[str] = []
+    pos = 0
+    while pos < len(raw):
+        end = min(pos + limit, len(raw))
+        while end < len(raw) and (raw[end] & 0xC0) == 0x80:
+            end -= 1
+        parts.append(raw[pos:end].decode("utf-8"))
+        pos = end
+    return parts
+
+
+# Any code point, lone surrogates included, weighted towards ASCII, 2-, 3- and 4-byte ones.
+_any_char = st.one_of(
+    st.characters(max_codepoint=0x7F),
+    st.characters(min_codepoint=0x80, max_codepoint=0x7FF),
+    st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF, categories=["Cs"]),
+    st.characters(min_codepoint=0x800, max_codepoint=0xFFFF),
+    st.characters(min_codepoint=0x10000),
+)
+_any_text = st.text(_any_char, max_size=80) | st.text(
+    st.characters(max_codepoint=0x7F), max_size=80
+)
+
+
+@given(_any_text, st.integers(0, 330))
+def test_property_byte_size_fast_path_gives_the_encoded_verdict(text: str, limit: int) -> None:
+    import lite_aicli.protocol.codec as codec
+
+    assert codec._over(text, limit) is _ref_over(text, limit)
+    size = len(text.encode("utf-8", "surrogatepass"))
+    for edge in (size - 1, size, size + 1, len(text), 4 * len(text), 4 * len(text) - 1):
+        if edge >= 0:
+            assert codec._over(text, edge) is _ref_over(text, edge)
+
+
+@given(
+    st.recursive(
+        _any_text | st.integers() | st.none(),
+        lambda inner: st.lists(inner, max_size=4) | st.dictionaries(_any_text, inner, max_size=4),
+        max_leaves=12,
+    )
+)
+def test_property_surrogate_scan_gives_the_same_verdict(tree: Any) -> None:
+    import lite_aicli.protocol.codec as codec
+
+    assert codec._has_surrogate(tree) is _ref_has_surrogate(tree)
+
+
+@given(_any_text, st.integers(4, 200))
+def test_property_split_fast_paths_give_the_same_pieces_or_the_same_error(
+    text: str, limit: int
+) -> None:
+    import lite_aicli.protocol.codec as codec
+
+    try:
+        want: list[str] | type[Exception] = _ref_split(text, limit)
+    except UnicodeEncodeError:
+        want = UnicodeEncodeError
+    try:
+        got: list[str] | type[Exception] = codec._split(text, limit)
+    except UnicodeEncodeError:
+        got = UnicodeEncodeError
+    assert got == want
+
+
+_EDGES = [
+    "",
+    "a",
+    "a" * MAX_CHUNK,
+    "a" * (MAX_CHUNK + 1),
+    "é" * (MAX_CHUNK // 4),
+    "é" * (MAX_CHUNK // 2),
+    "é" * (MAX_CHUNK // 2 + 1),
+    "😀" * (MAX_CHUNK // 4 + 1),
+    "a" * (3 * MAX_CHUNK) + "é",
+]
+
+
+@pytest.mark.parametrize("text", _EDGES)
+def test_split_chunk_at_the_limits_matches_the_byte_cutter(text: str) -> None:
+    assert split_chunk(text) == _ref_split(text, MAX_CHUNK)
+
+
+@given(_any_text)
+def test_property_decode_of_a_text_field_gives_the_same_verdict_as_before(text: str) -> None:
+    """A chunk's data at the limit: refused exactly when its UTF-8 is over MAX_CHUNK, or when it
+    holds a lone surrogate (padded to land on both sides of the limit)."""
+    exact = MAX_CHUNK - len(text.encode("utf-8", "surrogatepass"))
+    for pad in (exact, exact + 1, MAX_CHUNK // 4, 0):
+        data = "a" * max(pad, 0) + text
+        frame = json.dumps({"t": "chunk", "id": "r", "data": data}, ensure_ascii=False)
+        refused = _ref_has_surrogate(data) or len(data.encode("utf-8", "surrogatepass")) > MAX_CHUNK
+        try:
+            decode(frame)
+        except ProtocolError:
+            assert refused
+        else:
+            assert not refused

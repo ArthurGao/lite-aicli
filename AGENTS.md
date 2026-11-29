@@ -60,8 +60,10 @@ subscription (design §14). Next: A0–A3, the connector and the hub (design §1
    Every hub feature has a test with two accounts.
 8. **The CLI holds no logic**: it parses input, calls the library and prints.
 9. **Layers** (design §2): `drivers` and `protocol` import nothing else from the package; `local`, `connector`
-   and `hub` never import each other; `hub` imports neither `drivers` nor `upstreams`; the model list, caps and
-   log live in `upstreams` so they hold for both entrances; no lite module is a dependency. Tests check each.
+   and `hub` never import each other; `hub` imports neither `drivers` nor `upstreams`; `common` (stdlib-only
+   helpers) imports nothing from the package, and every layer but `drivers` and `protocol` may use it; the model
+   list, caps and log live in `upstreams` so they hold for both entrances; no lite module is a dependency. Tests
+   check each.
 10. **Tests never call a real model, a paid API, a vendor CLI or SDK, or llm-gateway.** `tests/conftest.py` refuses every
     socket except loopback ports the test opened. Live runs are `-m live`, need `LITEAICLI_LIVE=1`, and happen
     only when the owner asks (they spend subscription quota that Claude Code shares).

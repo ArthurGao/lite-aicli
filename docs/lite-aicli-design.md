@@ -141,17 +141,20 @@ lite_aicli/
   upstreams/    configuration, model list, caps, concurrency, log;
                 the `http` upstream                                httpx
   local/        `Local` (library) and the loopback server          starlette, uvicorn (extra `serve`)
-  protocol/     frames, codec, version negotiation                 no I/O, standard library only
+  protocol/     frames, codec, version negotiation,
+                strict JSON and header rules                       no I/O, standard library only
   connector/    WebSocket client                                   websockets
   hub/          ASGI app: connect endpoint, facade, tokens,
                 channels/                                          starlette, uvicorn (extra `hub`)
   cli.py        Typer: serve / connect / status / doctor / hub …   no logic (rule 8)
+  common.py     ASGI plumbing, error body, bind check, async race   standard library only
 ```
 
 Imports go one way: `drivers` ← `upstreams` ← `local` and `connector`; `protocol` ← `connector` and `hub`.
 `drivers` and `protocol` import nothing else from the package; `local`, `connector` and `hub` never import
 each other; `hub` imports neither `drivers` nor `upstreams` (a host does not install a CLI's SDK). A test
-checks each of these. lite-aicli depends on no lite module.
+checks each of these. `common` imports nothing from the package; every layer but `drivers` and `protocol` may
+import it (`drivers` keeps its own copies, so it stays standalone). lite-aicli depends on no lite module.
 
 ## 3. Compliance boundary
 

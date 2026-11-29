@@ -1197,3 +1197,15 @@ def test_a_second_signal_ends_the_process_with_128_plus_the_signal(
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_the_stop_codes_are_the_protocols_token_version_and_replaced_closes() -> None:
+    from lite_aicli.connector import client
+    from lite_aicli.protocol import CLOSE_BAD_TOKEN, CLOSE_REPLACED, CLOSE_VERSION
+
+    assert {code: exit_code for code, (exit_code, _) in client._STOPS.items()} == {
+        CLOSE_BAD_TOKEN: 3,
+        CLOSE_VERSION: 4,
+        CLOSE_REPLACED: 5,
+    }
+    assert (CLOSE_BAD_TOKEN, CLOSE_VERSION, CLOSE_REPLACED) == (4401, 4426, 4001)

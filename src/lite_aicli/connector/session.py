@@ -11,12 +11,13 @@ import asyncio
 import codecs
 import functools
 import logging
-import re
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 import lite_aicli
 from lite_aicli.protocol import (
+    MAX_HEADER_BYTES,
+    MAX_HEADERS,
     Cancel,
     Chunk,
     End,
@@ -31,21 +32,17 @@ from lite_aicli.protocol import (
     Unknown,
     UpstreamInfo,
     encode,
+    header_carried,
     split_chunk,
 )
-from lite_aicli.upstreams.base import UpstreamReply, close_within, reply_header_allowed
-from lite_aicli.upstreams.config import CliUpstreamConfig
-from lite_aicli.upstreams.errors import (
-    AicliError,
-    BadRequest,
-    Busy,
-    ModelNotAllowed,
-    OverLimit,
-    UnsupportedFeature,
-    UpstreamLost,
-    UpstreamUnreachable,
-    UsageUnavailable,
+from lite_aicli.upstreams.base import (
+    CLOSE_GRACE_S,
+    UpstreamReply,
+    close_within,
+    reply_header_allowed,
 )
+from lite_aicli.upstreams.config import CliUpstreamConfig
+from lite_aicli.upstreams.errors import AicliError, BadRequest
 
 if TYPE_CHECKING:
     from lite_aicli.upstreams.layer import Upstreams
@@ -55,21 +52,8 @@ _log = logging.getLogger(__name__)
 Send = Callable[[Frame], Awaitable[None]]
 
 # The one method and path the connector serves, compared as raw strings (design §5.3).
-CLOSE_GRACE_S = 10.0  # how long closing a reply may take before it is abandoned
-
 _METHOD = "POST"
 _PATH = "/v1/chat/completions"
-
-_CODES: dict[type[AicliError], str] = {
-    BadRequest: "bad_request",
-    ModelNotAllowed: "model_not_allowed",
-    UnsupportedFeature: "unsupported_feature",
-    Busy: "busy",
-    OverLimit: "over_limit",
-    UsageUnavailable: "usage_unavailable",
-    UpstreamUnreachable: "upstream_unreachable",
-    UpstreamLost: "upstream_lost",
-}
 
 # (status, type) of the codes that have no library error class.
 _OWN: dict[str, tuple[int, str]] = {
@@ -91,11 +75,9 @@ def _own_error(rid: str, code: str) -> Error:
 
 
 def _mapped(rid: str, exc: Exception) -> Error:
-    """The error frame for a failure: a known library error keeps its status and type."""
-    if isinstance(exc, AicliError):
-        for cls, code in _CODES.items():
-            if isinstance(exc, cls):
-                return _error(rid, code, exc.status, exc.type)
+    """The error frame for a failure: a library error with a code keeps its status and type."""
+    if isinstance(exc, AicliError) and exc.code is not None:
+        return _error(rid, exc.code, exc.status, exc.type)
     _log.warning("a request failed at the connector (%s)", type(exc).__name__)
     return _own_error(rid, "upstream_error")
 
@@ -108,22 +90,10 @@ def _json_content_type(headers: tuple[tuple[str, str], ...]) -> bool:
     return True
 
 
-# What the codec carries in a head (design §4.2); a header outside it is dropped, not refused.
-_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
-_MAX_HEADERS = 64
-_MAX_HEADER_VALUE = 4096
-_MAX_HEADER_BYTES = 16 * 1024
-
-
-def _value_ok(value: str) -> bool:
-    return len(value) <= _MAX_HEADER_VALUE and not any(
-        (ord(c) < 0x20 and c != "\t") or ord(c) == 0x7F or 0xD800 <= ord(c) <= 0xDFFF for c in value
-    )
-
-
 def _head(rid: str, reply: UpstreamReply) -> Head | None:
-    """The head frame of a reply: allowed headers the codec carries, the rest dropped silently.
-    None when the reply cannot be carried at all (its status)."""
+    """The head frame of a reply: allowed headers the codec carries (design §4.2), the rest
+    dropped silently, not refused. None when the reply cannot be carried at all (its status:
+    the trial encode below is what checks it)."""
     kept: list[tuple[str, str]] = []
     seen: set[str] = set()
     total = 0
@@ -132,10 +102,9 @@ def _head(rid: str, reply: UpstreamReply) -> Head | None:
         if (
             lower in seen
             or not reply_header_allowed(lower)
-            or _TOKEN.fullmatch(lower) is None
-            or not _value_ok(value)
-            or len(kept) == _MAX_HEADERS
-            or total + len(lower) + len(value) > _MAX_HEADER_BYTES
+            or not header_carried(lower, value)
+            or len(kept) == MAX_HEADERS
+            or total + len(lower) + len(value) > MAX_HEADER_BYTES
         ):
             continue
         kept.append((lower, value))

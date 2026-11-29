@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import stat
@@ -635,3 +636,76 @@ def test_concurrent_lookups_from_threads_never_read_the_file_at_the_same_time(
         t.join(5)
     assert most == 1
     assert sorted(found) == sorted([(alice, "alice")] * 4 + [(bob, "bob")] * 4)
+
+
+# ---- check_and_touch: the connection's re-check -----------------------------------------------
+
+
+def test_check_and_touch_holds_for_the_tokens_own_entry_and_records_last_seen(
+    make_store: StoreFactory, clock: Clock
+) -> None:
+    store = make_store()
+    token = store.add("alice", "laptop")
+    entry = store.lookup(token)
+    assert entry is not None
+    clock.now = T0 + timedelta(seconds=7)
+    assert store.check_and_touch(token, entry) is True
+    assert store.lookup(token) == TokenEntry(entry.id, "alice", "laptop", T0, clock.now)
+
+
+def test_check_and_touch_fails_for_a_revoked_unknown_or_other_entry(
+    make_store: StoreFactory,
+) -> None:
+    store = make_store()
+    token = store.add("alice", "")
+    other = store.add("bob", "")
+    entry = store.lookup(token)
+    other_entry = store.lookup(other)
+    assert entry is not None and other_entry is not None
+    assert store.check_and_touch(token, other_entry) is False  # another id and account
+    assert store.check_and_touch(token, TokenEntry(entry.id, "bob", "", T0, None)) is False
+    assert store.check_and_touch("lac_" + "A" * 43, entry) is False
+    assert store.check_and_touch("not a token", entry) is False
+    assert store.revoke(entry.id)
+    assert store.check_and_touch(token, entry) is False
+    assert store.lookup(other) == other_entry  # untouched by the failed checks
+
+
+def test_check_and_touch_reads_the_file_once_when_last_seen_is_not_due(
+    path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FileTokenStore(path, clock=clock)
+    token = store.add("alice", "")
+    entry = store.lookup(token)
+    assert entry is not None
+    assert store.check_and_touch(token, entry)  # writes last_seen: due the first time
+    clock.now = T0 + timedelta(seconds=5)  # within TOUCH_INTERVAL: nothing to write
+    calls: list[str] = []
+    real_lstat = os.lstat
+
+    def counting(p: Any) -> os.stat_result:
+        calls.append(str(p))
+        return real_lstat(p)
+
+    monkeypatch.setattr(os, "lstat", counting)
+    assert store.check_and_touch(token, entry)
+    assert calls == [str(path)]
+
+
+def test_a_last_seen_that_cannot_be_written_does_not_refuse_the_token(
+    path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = FileTokenStore(path, clock=clock)
+    token = store.add("alice", "")
+    entry = store.lookup(token)
+    assert entry is not None
+    path.parent.chmod(0o500)  # the rewrite's temporary file cannot be created
+    try:
+        with caplog.at_level(logging.WARNING, logger="lite_aicli.hub.tokens"):
+            assert store.check_and_touch(token, entry) is True
+    finally:
+        path.parent.chmod(0o700)
+    assert [r.getMessage() for r in caplog.records] == [
+        "the token store failed to record last seen (PermissionError)"
+    ]
+    assert token not in caplog.text

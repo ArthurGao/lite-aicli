@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from typing import Any
 
@@ -23,6 +22,7 @@ from lite_aicli.protocol.frames import (
     UpstreamInfo,
     Welcome,
 )
+from lite_aicli.protocol.strict_json import finite_float, no_duplicates, refuse_constant
 
 SUBPROTOCOL = "liteaicli.v1"
 MAX_FRAME = 9 * 1024 * 1024
@@ -52,7 +52,10 @@ CLOSE_PROTOCOL = 4400
 CLOSE_BAD_TOKEN = 4401
 CLOSE_VERSION = 4426
 CLOSE_REPLACED = 4001
-STOP_CODES: frozenset[int] = frozenset({CLOSE_BAD_TOKEN, CLOSE_VERSION, CLOSE_REPLACED})
+# WebSocket's own codes (RFC 6455 section 7.4.1) that both sides close with.
+CLOSE_GOING_AWAY = 1001
+CLOSE_TOO_BIG = 1009
+CLOSE_INTERNAL = 1011
 
 
 class ProtocolError(Exception):
@@ -63,48 +66,42 @@ class ProtocolError(Exception):
         self.frame_id = frame_id
 
 
-def _refuse_constant(name: str) -> Any:
-    raise ValueError(f"{name} is not JSON")
-
-
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):  # 1e999 overflows to infinity
-        raise ValueError(f"{text} is not a finite number")
-    return value
-
-
-def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate key")
-        out[key] = value
-    return out
+class FrameTooBig(ProtocolError):
+    """A frame over `MAX_FRAME` bytes in UTF-8 (a receiver closes the socket with 1009)."""
 
 
 _STRICT_JSON = json.JSONDecoder(
-    parse_constant=_refuse_constant,
-    parse_float=_finite_float,
-    object_pairs_hook=_no_duplicates,
+    parse_constant=refuse_constant,
+    parse_float=finite_float,
+    object_pairs_hook=no_duplicates,
 )
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
-def _size(text: str) -> int:
-    try:
-        return len(text.encode("utf-8"))
-    except UnicodeEncodeError:
-        raise ProtocolError("text is not valid UTF-8") from None
+
+def _surrogate_in(text: str) -> bool:
+    return not text.isascii() and _SURROGATE.search(text) is not None
+
+
+def _over(text: str, limit: int) -> bool:
+    """Whether `text` is over `limit` bytes in UTF-8, a lone surrogate counted as 3 bytes
+    (`surrogatepass`). Encoded only when the character count cannot decide it."""
+    n = len(text)
+    if n > limit:  # every character is at least one byte
+        return True
+    if n * 4 <= limit or text.isascii():  # at most four bytes each; exactly one when ASCII
+        return False
+    return len(text.encode("utf-8", "surrogatepass")) > limit
 
 
 # ---- decoding ---------------------------------------------------------------------------------
 
 _ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
-_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
+HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")  # an HTTP token
 _ERROR_TYPE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _CONNECTOR = re.compile(r"[0-9A-Za-z.+-]{1,32}")
-_ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
-_UPSTREAM = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")  # the one account-name rule (design §6.5)
+UPSTREAM_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _UNKNOWN_T = re.compile(r"[a-z_]{1,32}")
 
 _FORBIDDEN_HEADERS: frozenset[str] = frozenset(
@@ -120,17 +117,14 @@ _FORBIDDEN_HEADERS: frozenset[str] = frozenset(
         "host",
     }
 )
-_MAX_HEADERS = 64
-_MAX_HEADER_VALUE = 4096
-_MAX_HEADER_BYTES = 16 * 1024
+MAX_HEADERS = 64
+MAX_HEADER_VALUE = 4096
+MAX_HEADER_BYTES = 16 * 1024  # names and values together, counted in characters
 _MAX_MESSAGE = 2048
 _MAX_LABEL = 128
 _MAX_UPSTREAMS = 16
 _MAX_MODELS = 64
 _MAX_FEATURES = 8
-_KNOWN = frozenset(
-    {"hello", "welcome", "request", "head", "chunk", "end", "error", "cancel", "ping", "pong"}
-)
 _NEEDS_ID = frozenset({"request", "head", "chunk", "end", "cancel"})
 
 
@@ -138,12 +132,36 @@ def _has_control(value: str, allow_tab: bool = False) -> bool:
     return any((ord(c) < 0x20 and not (allow_tab and c == "\t")) or ord(c) == 0x7F for c in value)
 
 
+# The reply headers a head may carry to the host (design §5.3); anything else is dropped.
+IGNORED_HEADER = "x-liteaicli-ignored-params"  # the request parameters an upstream ignored
+REPLY_HEADERS = frozenset({"content-type", "retry-after", IGNORED_HEADER})
+_REPLY_PREFIX = "x-llmgw-"
+
+
+def reply_header_allowed(name: str) -> bool:
+    lowered = name.lower()
+    return lowered in REPLY_HEADERS or lowered.startswith(_REPLY_PREFIX)
+
+
+def header_carried(name: str, value: str) -> bool:
+    """Whether one header passes the codec's per-header rules: a token name that is not a
+    hop-by-hop one, a value of at most `MAX_HEADER_VALUE` characters with no control character
+    (tab allowed) and no lone surrogate. The count and total limits are the caller's."""
+    return (
+        HEADER_NAME.fullmatch(name) is not None
+        and name.lower() not in _FORBIDDEN_HEADERS
+        and len(value) <= MAX_HEADER_VALUE
+        and not _has_control(value, allow_tab=True)
+        and not _surrogate_in(value)
+    )
+
+
 def _has_surrogate(root: Any) -> bool:
     stack = [root]
     while stack:
         item = stack.pop()
         if isinstance(item, str):
-            if any(0xD800 <= ord(c) <= 0xDFFF for c in item):
+            if _surrogate_in(item):
                 return True
         elif isinstance(item, dict):
             stack.extend(item.keys())
@@ -201,14 +219,14 @@ def _labels(obj: dict[str, Any], key: str, fid: str | None, most: int) -> tuple[
 
 def _headers(obj: dict[str, Any], fid: str | None) -> Headers:
     value = obj.get("headers")
-    if not isinstance(value, dict) or len(value) > _MAX_HEADERS:
-        raise ProtocolError(f"headers must be an object of at most {_MAX_HEADERS} entries", fid)
+    if not isinstance(value, dict) or len(value) > MAX_HEADERS:
+        raise ProtocolError(f"headers must be an object of at most {MAX_HEADERS} entries", fid)
     seen: set[str] = set()
     total = 0
     for name, val in value.items():
         if not isinstance(val, str):
             raise ProtocolError("header values must be strings", fid)
-        if _TOKEN.fullmatch(name) is None:
+        if HEADER_NAME.fullmatch(name) is None:
             raise ProtocolError("a header name is not a token", fid)
         lower = name.lower()
         if lower in _FORBIDDEN_HEADERS:
@@ -216,17 +234,17 @@ def _headers(obj: dict[str, Any], fid: str | None) -> Headers:
         if lower in seen:
             raise ProtocolError("duplicate header name", fid)
         seen.add(lower)
-        if len(val) > _MAX_HEADER_VALUE or _has_control(val, allow_tab=True):
+        if len(val) > MAX_HEADER_VALUE or _has_control(val, allow_tab=True):
             raise ProtocolError("a header value is too long or has control characters", fid)
         total += len(name) + len(val)
-    if total > _MAX_HEADER_BYTES:
+    if total > MAX_HEADER_BYTES:
         raise ProtocolError("headers are over 16 KiB", fid)
     return tuple(value.items())
 
 
 def _text_limited(obj: dict[str, Any], key: str, limit: int, fid: str | None) -> str:
     value = _str(obj, key, fid)
-    if len(value.encode("utf-8")) > limit:  # surrogates were refused before this point
+    if _over(value, limit):  # surrogates were refused before this point
         raise ProtocolError(f"{key} is over {limit} bytes", fid)
     return value
 
@@ -269,8 +287,10 @@ def decode(text: str) -> Frame | Unknown:
     """Parse one frame. Unknown types come back as `Unknown`; a broken known one raises."""
     if not isinstance(text, str):
         raise ProtocolError("frame must be text")
-    if _size(text) > MAX_FRAME:
-        raise ProtocolError(f"frame is over {MAX_FRAME} bytes")
+    if _over(text, MAX_FRAME):
+        raise FrameTooBig(f"frame is over {MAX_FRAME} bytes")
+    if _surrogate_in(text):
+        raise ProtocolError("text is not valid UTF-8")
     try:
         obj = _STRICT_JSON.decode(text)
     except (ValueError, RecursionError):
@@ -296,7 +316,7 @@ def decode(text: str) -> Frame | Unknown:
         return Hello(_matching(obj, "connector", _CONNECTOR, None), tuple(_info(u) for u in ups))
     if t == "welcome":
         return Welcome(
-            _matching(obj, "account", _ACCOUNT, None),
+            _matching(obj, "account", ACCOUNT, None),
             _str(obj, "hub", None),
             _int(obj, "ping_s", None, 1, 3600),
         )
@@ -316,7 +336,7 @@ def decode(text: str) -> Frame | Unknown:
     if t == "request":
         upstream = obj.get("upstream")
         if upstream is not None:
-            upstream = _matching(obj, "upstream", _UPSTREAM, fid)
+            upstream = _matching(obj, "upstream", UPSTREAM_NAME, fid)
         method = _str(obj, "method", fid)
         if method not in ("GET", "POST"):
             raise ProtocolError("method must be GET or POST", fid)
@@ -412,6 +432,7 @@ _NAMES: dict[type, str] = {
     Ping: "ping",
     Pong: "pong",
 }
+_KNOWN = frozenset(_NAMES.values())
 
 
 def encode(frame: Frame) -> str:
@@ -433,6 +454,10 @@ def encode(frame: Frame) -> str:
 
 
 def _split(data: str, limit: int) -> list[str]:
+    if data.isascii():  # one byte per character: slice the text itself
+        return [data[i : i + limit] for i in range(0, len(data), limit)]
+    if len(data) * 4 <= limit and not _surrogate_in(data):  # fits as it is
+        return [data]
     raw = data.encode("utf-8")
     parts: list[str] = []
     pos = 0

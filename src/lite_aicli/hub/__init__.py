@@ -40,7 +40,7 @@ _WHERE = {
     "TokenStore": "tokens",
 }
 
-__all__ = [
+__all__ = [  # a literal list: static tools read it as the TYPE_CHECKING re-exports
     "ConnectEndpoint",
     "Connection",
     "FileTokenStore",

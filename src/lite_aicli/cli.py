@@ -214,9 +214,9 @@ def token_list(file: TokenFileOption = None) -> None:
         )
         for e in entries
     ]
-    widths = [max(len(row[i]) for row in rows) for i in range(4)]
-    for row in rows:
-        typer.echo("  ".join([*(v.ljust(w) for v, w in zip(row, widths, strict=False)), row[4]]))
+    widths = [max(len(v) for v in column) for column in zip(*rows, strict=True)]
+    for row in rows:  # the last column is never empty, so rstrip() only drops its padding
+        typer.echo("  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip())
 
 
 @token_app.command("revoke")

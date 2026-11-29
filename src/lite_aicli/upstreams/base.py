@@ -1,4 +1,4 @@
-"""What every upstream looks like to the layer (standard library only)."""
+"""What every upstream looks like to the layer (standard library and `protocol` only)."""
 
 from __future__ import annotations
 
@@ -8,14 +8,22 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mappi
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-IGNORED_HEADER = "x-liteaicli-ignored-params"  # the request parameters an upstream ignored
-REPLY_HEADERS = frozenset({"content-type", "retry-after", IGNORED_HEADER})
-# plus any "x-llmgw-*"
+# The reply headers an entrance passes on (plus any "x-llmgw-*"): one allowlist for both
+# entrances and the hub, kept in `protocol`.
+from lite_aicli.protocol import IGNORED_HEADER, REPLY_HEADERS, reply_header_allowed
 
+__all__ = [
+    "CLOSE_GRACE_S",
+    "IGNORED_HEADER",
+    "REPLY_HEADERS",
+    "ReportedUsage",
+    "Upstream",
+    "UpstreamReply",
+    "close_within",
+    "reply_header_allowed",
+]
 
-def reply_header_allowed(name: str) -> bool:
-    lowered = name.lower()
-    return lowered in REPLY_HEADERS or lowered.startswith("x-llmgw-")
+CLOSE_GRACE_S = 10.0  # how long closing a reply may take before it is abandoned
 
 
 async def close_within(
