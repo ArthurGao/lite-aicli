@@ -157,3 +157,13 @@ def test_the_connector_imports_only_protocol_and_upstreams_from_the_package() ->
         "{'claude_agent_sdk', 'starlette', 'uvicorn', 'websockets'}))"
     )
     assert _run(code) == "[]"
+
+
+def test_the_connector_client_imports_no_other_entrance_hub_or_driver() -> None:
+    code = (
+        "import lite_aicli.connector.client, sys;"
+        "print(sorted(m for m in sys.modules if m.startswith(('lite_aicli.hub', "
+        "'lite_aicli.local', 'lite_aicli.drivers')) or m.split('.')[0] in "
+        "{'claude_agent_sdk', 'starlette', 'uvicorn'}))"
+    )
+    assert _run(code) == "[]"

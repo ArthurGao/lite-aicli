@@ -697,3 +697,34 @@ async def test_the_session_grace_bounds_aclose_even_when_the_layer_waits_longer(
     await asyncio.wait_for(feed.closing.wait(), 1.0)
     await asyncio.sleep(0.6)
     await drain(await env.layer.open(body()))
+
+
+# ---- reject (a frame for one request broke the protocol) ----------------------------------------
+
+
+async def test_reject_ends_an_in_flight_request_with_one_protocol_error(
+    env: Env, sent: Recorder
+) -> None:
+    feed = Feed(b"first", end=False)
+    env.a.feeds.append(feed)
+    session = Session(env.layer, sent)
+    await session.handle(request("r1"))
+    await sent.until(lambda fs: len(fs) == 2)
+    await session.reject("r1")
+    await sent.ended("r1")
+    await settle(lambda: session.in_flight == 0)
+    protocol = Error("r1", "protocol", 400, "liteaicli_protocol", message("protocol"))
+    assert sent.of("r1") == [Head("r1", 200, JSON), Chunk("r1", "first"), protocol]
+    assert feed.closed == 1
+    await session.aclose()
+
+
+async def test_reject_of_an_unknown_id_sends_one_protocol_error(env: Env, sent: Recorder) -> None:
+    session = Session(env.layer, sent)
+    await session.reject("fresh")
+    await sent.ended("fresh")
+    assert sent.frames == [
+        Error("fresh", "protocol", 400, "liteaicli_protocol", message("protocol"))
+    ]
+    assert env.calls() == 0
+    await session.aclose()

@@ -218,17 +218,35 @@ class Session:
             await asyncio.gather(*self._live, return_exceptions=True)
             await asyncio.sleep(0)  # a done task leaves `_live` in its callback, run by the loop
 
-    async def _start(self, req: Request) -> None:
+    async def reject(self, rid: str) -> None:
+        """A frame for request `rid` broke the protocol: that request ends here, with one
+        `protocol` error (a request still in flight under that id is cancelled first). Waits
+        while the task cap is reached, like a request."""
+        if self._closed:
+            _log.info("ignored a broken frame: the session is closed")
+        elif await self._admitted("a broken frame"):
+            self._end_with_protocol_error(rid)
+
+    async def _admitted(self, what: str) -> bool:
+        """Wait until a task may start; False when the session closed meanwhile."""
         while len(self._live) >= self._cap:
             await asyncio.wait(set(self._live), return_when=asyncio.FIRST_COMPLETED)
             if self._closed:
-                _log.info("ignored a frame of type Request: the session is closed")
-                return
+                _log.info("ignored %s: the session is closed", what)
+                return False
+        return True
+
+    def _end_with_protocol_error(self, rid: str) -> None:
+        self._stop(rid)
+        self._spawn(rid, self._refuse(_own_error(rid, "protocol")))
+
+    async def _start(self, req: Request) -> None:
+        if not await self._admitted("a frame of type Request"):
+            return
         rid = req.id
         if rid in self._by_id:
             # The hub reused an id still in flight: that request ends here, with one error.
-            self._stop(rid)
-            self._spawn(rid, self._refuse(_own_error(rid, "protocol")))
+            self._end_with_protocol_error(rid)
             return
         self._spawn(rid, self._serve(req))
 

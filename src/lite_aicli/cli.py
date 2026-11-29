@@ -1,14 +1,16 @@
-"""The `liteaicli` command line: `serve`, `accept-risk`, `status`, `doctor`. No logic lives here."""
+"""The `liteaicli` command line: `serve`, `connect`, `accept-risk`, `status`, `doctor`. No logic
+lives here."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -20,10 +22,15 @@ from lite_aicli.upstreams.errors import AicliError, ConfigError
 DEFAULT_PORT = 8761  # equals lite_aicli.local.server.DEFAULT_PORT (a test pins it); the server
 # module needs the `serve` extra, so `status` and `doctor` must not import it for a default.
 _SERVER_MODULE = "lite_aicli.local.server"
-_SERVE_EXTRA = (
-    "the `serve` extra is not installed: install it with "
-    "`uv tool install 'lite-aicli[serve]'` or `pip install 'lite-aicli[serve]'`"
-)
+_CLIENT_MODULE = "lite_aicli.connector.client"  # needs the `connect` extra (websockets)
+
+
+def _missing_extra(extra: str) -> str:
+    return (
+        f"the `{extra}` extra is not installed: install it with "
+        f"`uv tool install 'lite-aicli[{extra}]'` or `pip install 'lite-aicli[{extra}]'`"
+    )
+
 
 app = typer.Typer(
     add_completion=False, no_args_is_help=True, help="Official AI CLIs as model calls"
@@ -62,20 +69,49 @@ def serve(
     """Serve the OpenAI-compatible endpoint on this computer's loopback address."""
     with _expected_errors():
         cfg = load(config)
-        if notice.accepted_on(layer.default_state_dir()) is None:
-            typer.echo(f"{notice.NOTICE}\n{notice.NOT_ACCEPTED}", err=True)
-            raise typer.Exit(2)
-        try:
-            server = importlib.import_module(_SERVER_MODULE)
-        except ImportError as exc:
-            name = exc.name or ""
-            if name.split(".")[0] not in ("starlette", "uvicorn") and name != _SERVER_MODULE:
-                raise
-            typer.echo(_SERVE_EXTRA, err=True)
-            raise typer.Exit(1) from None
+        _require_notice()
+        server = _import_extra(_SERVER_MODULE, "serve", ("starlette", "uvicorn"))
         upstreams = layer.Upstreams(cfg)
         token = os.environ.get("LITEAICLI_LOCAL_TOKEN") or None
         server.run(upstreams, port=port, local_token=token)
+
+
+@app.command()
+def connect(config: ConfigOption = None) -> None:
+    """Dial out to the hub and serve its requests until stopped (Ctrl-C). Opens no port."""
+    with _expected_errors():
+        cfg = load(config)
+        _require_notice()
+        client = _import_extra(_CLIENT_MODULE, "connect", ("websockets",))
+        client.dial_url(cfg.hub)
+        token = client.read_token(cfg, os.environ)
+        upstreams = layer.Upstreams(cfg)
+        code = asyncio.run(
+            client.run_until_signalled(cfg, token=token, upstreams=upstreams, on_status=_status)
+        )
+    raise typer.Exit(code)
+
+
+def _status(line: str) -> None:
+    typer.echo(f"liteaicli: {line}", err=True)
+
+
+def _require_notice() -> None:
+    if notice.accepted_on(layer.default_state_dir()) is None:
+        typer.echo(f"{notice.NOTICE}\n{notice.NOT_ACCEPTED}", err=True)
+        raise typer.Exit(2)
+
+
+def _import_extra(module: str, extra: str, packages: tuple[str, ...]) -> Any:
+    """Import a module that needs an extra; a missing extra is a message and exit 1."""
+    try:
+        return importlib.import_module(module)
+    except ImportError as exc:
+        name = exc.name or ""
+        if name.split(".")[0] not in packages and name != module:
+            raise
+        typer.echo(_missing_extra(extra), err=True)
+        raise typer.Exit(1) from None
 
 
 @app.command("accept-risk")

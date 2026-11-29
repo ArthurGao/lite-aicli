@@ -274,3 +274,142 @@ def test_serve_runs_once_the_notice_is_accepted(
     assert runner.invoke(cli.app, ["accept-risk"]).exit_code == 0
     assert runner.invoke(cli.app, ["serve", "--config", str(cfg)]).exit_code == 0
     assert recorder.calls == [{"models": ["m1"], "port": 8761, "local_token": None}]
+
+
+# ---- connect ------------------------------------------------------------------------------------
+
+CONNECT_TOML = 'hub = "https://hub.example/aicli/connect"\n' + HTTP_TOML
+
+
+class ConnectRecorder:
+    def __init__(self, code: int = 0) -> None:
+        self.code = code
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, config: Any, **kwargs: Any) -> int:
+        kwargs["on_status"]("connected to the hub as account default")
+        self.calls.append(
+            {
+                "hub": config.hub,
+                "token": kwargs["token"],
+                "models": [m["id"] for m in kwargs["upstreams"].models()],
+            }
+        )
+        return self.code
+
+
+@pytest.fixture
+def connector(monkeypatch: pytest.MonkeyPatch) -> ConnectRecorder:
+    from lite_aicli.connector import client
+
+    rec = ConnectRecorder()
+    monkeypatch.setattr(client, "run_until_signalled", rec)
+    monkeypatch.delenv("LITEAICLI_TOKEN", raising=False)
+    return rec
+
+
+def _connect_cfg(tmp_path: Path, extra: str = "", *, hub: bool = True) -> Path:
+    path = tmp_path / "connect.toml"
+    path.write_text(extra + (CONNECT_TOML if hub else HTTP_TOML))
+    path.chmod(0o600)
+    return path
+
+
+def test_connect_reads_the_token_from_the_environment_and_runs(
+    state: Path, tmp_path: Path, connector: ConnectRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITEAICLI_TOKEN", "pair-tok")
+    result = runner.invoke(cli.app, ["connect", "--config", str(_connect_cfg(tmp_path))])
+    assert result.exit_code == 0, result.output
+    assert connector.calls == [
+        {"hub": "https://hub.example/aicli/connect", "token": "pair-tok", "models": ["m1"]}
+    ]
+    assert result.output == "liteaicli: connected to the hub as account default\n"
+    assert "pair-tok" not in result.output
+
+
+def test_connect_reads_a_mode_600_token_file(
+    state: Path, tmp_path: Path, connector: ConnectRecorder
+) -> None:
+    token = tmp_path / "token"
+    token.write_text("file-tok\n")
+    token.chmod(0o600)
+    cfg = _connect_cfg(tmp_path, f'token_file = "{token}"\n')
+    result = runner.invoke(cli.app, ["connect", "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert [c["token"] for c in connector.calls] == ["file-tok"]
+
+
+@pytest.mark.parametrize("code", [3, 4, 5])
+def test_connect_exits_with_the_connectors_code(
+    state: Path,
+    tmp_path: Path,
+    connector: ConnectRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+) -> None:
+    connector.code = code
+    monkeypatch.setenv("LITEAICLI_TOKEN", "pair-tok")
+    result = runner.invoke(cli.app, ["connect", "--config", str(_connect_cfg(tmp_path))])
+    assert result.exit_code == code
+
+
+def test_connect_without_a_hub_is_a_usage_error(
+    state: Path, tmp_path: Path, connector: ConnectRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITEAICLI_TOKEN", "pair-tok")
+    result = runner.invoke(cli.app, ["connect", "--config", str(_connect_cfg(tmp_path, hub=False))])
+    assert result.exit_code == 2
+    assert result.output == "hub is required by `liteaicli connect`: set it in the configuration\n"
+    assert connector.calls == []
+
+
+def test_connect_refuses_a_token_file_others_can_read(
+    state: Path, tmp_path: Path, connector: ConnectRecorder
+) -> None:
+    token = tmp_path / "token"
+    token.write_text("file-tok\n")
+    token.chmod(0o644)
+    cfg = _connect_cfg(tmp_path, f'token_file = "{token}"\n')
+    result = runner.invoke(cli.app, ["connect", "--config", str(cfg)])
+    assert result.exit_code == 2
+    assert result.output == f"token_file {token} must have mode 600 (it has 644)\n"
+    assert connector.calls == []
+
+
+def test_connect_without_any_token_is_a_usage_error(
+    state: Path, tmp_path: Path, connector: ConnectRecorder
+) -> None:
+    result = runner.invoke(cli.app, ["connect", "--config", str(_connect_cfg(tmp_path))])
+    assert result.exit_code == 2
+    assert result.output == (
+        "no pairing token: set token_file in the configuration or LITEAICLI_TOKEN\n"
+    )
+    assert connector.calls == []
+
+
+def test_connect_requires_the_accepted_notice(
+    unaccepted: Path, tmp_path: Path, connector: ConnectRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITEAICLI_TOKEN", "pair-tok")
+    result = runner.invoke(cli.app, ["connect", "--config", str(_connect_cfg(tmp_path))])
+    assert result.exit_code == 2
+    assert result.output == f"{notice.NOTICE}\n{notice.NOT_ACCEPTED}\n"
+    assert connector.calls == []
+
+
+def test_connect_without_the_connect_extra_says_how_to_install_it(
+    state: Path, tmp_path: Path, connector: ConnectRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(sys.modules, "lite_aicli.connector.client", raising=False)
+    for name in [m for m in sys.modules if m == "websockets" or m.startswith("websockets.")]:
+        monkeypatch.setitem(sys.modules, name, None)  # as if the extra were not installed
+    monkeypatch.setitem(sys.modules, "websockets", None)
+    monkeypatch.setenv("LITEAICLI_TOKEN", "pair-tok")
+    result = runner.invoke(cli.app, ["connect", "--config", str(_connect_cfg(tmp_path))])
+    assert result.exit_code == 1
+    assert result.output == (
+        "the `connect` extra is not installed: install it with "
+        "`uv tool install 'lite-aicli[connect]'` or `pip install 'lite-aicli[connect]'`\n"
+    )
+    assert connector.calls == []
