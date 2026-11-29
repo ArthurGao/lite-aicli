@@ -367,7 +367,12 @@ async def _never_run(_args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _offered(spec: ToolSpec) -> SdkMcpTool[Any]:
-    return tool(spec.name, spec.description, spec.parameters)(_never_run)
+    # verified: claude-agent-sdk 0.2.174 - the SDK keeps a dict as a JSON schema only when it has
+    # both `type` and `properties` (_build_input_schema); otherwise it reads it as a
+    # {param: type} map, so {"type": "object"} would gain a required string property "type".
+    # The defaults go first: every key of the caller's schema wins.
+    schema = {"type": "object", "properties": {}, **spec.parameters}
+    return tool(spec.name, spec.description, schema)(_never_run)
 
 
 async def _defer(

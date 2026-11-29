@@ -1094,3 +1094,38 @@ async def test_an_exception_type_whose_name_is_not_an_identifier_is_not_quoted()
         await make(fq).run(PROMPT, "m")
 
     assert info.value.message == "claude-agent-sdk failed: Exception"
+
+
+# --- tool schemas reach the model as JSON schemas ----------------------------------------------
+
+REF_SCHEMA = {
+    "$ref": "#/$defs/A",
+    "$defs": {"A": {"type": "object", "properties": {"x": {"type": "string"}}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        ({"type": "object"}, {"type": "object", "properties": {}}),
+        (
+            {"type": "object", "additionalProperties": False},
+            {"type": "object", "properties": {}, "additionalProperties": False},
+        ),
+        (REF_SCHEMA, {"type": "object", "properties": {}, **REF_SCHEMA}),
+        (WEATHER.parameters, WEATHER.parameters),
+    ],
+    ids=["bare-object", "closed-object", "ref", "with-properties"],
+)
+def test_a_tool_schema_reaches_the_model_unchanged_but_for_the_added_keys(
+    parameters: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    # verified: claude-agent-sdk 0.2.174 - _build_input_schema keeps a dict as a JSON schema only
+    # when it has a string `type` and `properties`; otherwise it reads it as {param: type}.
+    built = claude_agent_sdk._build_input_schema(
+        runner_module._offered(ToolSpec("f", "d", parameters))
+    )
+
+    assert built == expected
+    assert "type" not in built["properties"]
+    assert "required" not in built or built["required"] == parameters.get("required")
