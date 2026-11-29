@@ -1,3 +1,4 @@
+import asyncio
 import socket
 from collections.abc import Iterator
 from typing import Any
@@ -450,3 +451,92 @@ async def test_proxy_environment_variables_are_ignored(
     await reply.aclose()
     await up.aclose()
     assert len(fake.requests) == 1
+
+
+def _models_app(
+    status: int, payload: Any, seen: list[dict[str, Any]], raw: bytes | None = None
+) -> Any:
+    import json
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return
+        seen.append(
+            {
+                "method": scope["method"],
+                "path": scope["path"],
+                "auth": dict(scope["headers"]).get(b"authorization"),
+            }
+        )
+        body = raw if raw is not None else json.dumps(payload).encode()
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": body})
+
+    return lambda port: app
+
+
+async def test_probe_models_gets_v1_models_over_loopback_with_the_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.serve_helpers import serve_on_loopback
+
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setenv("LOCAL_KEY", "k-1")
+    app = _models_app(200, {"data": [{"id": "m1"}, {"id": "m2"}]}, seen)
+    with serve_on_loopback(app) as port:
+        cfg = HttpUpstreamConfig(
+            "local", f"http://127.0.0.1:{port}/base", ("m1",), api_key_env="LOCAL_KEY"
+        )
+        up = HttpUpstream(cfg)
+        assert await up.probe_models(5) == ["m1", "m2"]
+        await up.aclose()
+    assert seen == [{"method": "GET", "path": "/base/v1/models", "auth": b"Bearer k-1"}]
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "raw", "message"),
+    [
+        (503, {"data": []}, None, "answered status 503"),
+        (200, {"data": "x"}, None, "not a model list"),
+        (200, {"data": [{"id": 1}]}, None, "not a model list"),
+        (200, None, b"[" * 100000, "not a model list"),
+        (200, None, b" " * 1_100_000, "more than 1 MiB"),
+    ],
+)
+async def test_probe_models_refuses_a_bad_answer_with_a_safe_message(
+    status: int, payload: Any, raw: bytes | None, message: str
+) -> None:
+    from tests.serve_helpers import serve_on_loopback
+
+    with serve_on_loopback(_models_app(status, payload, [], raw)) as port:
+        up = HttpUpstream(HttpUpstreamConfig("local", f"http://127.0.0.1:{port}", ("m1",)))
+        with pytest.raises(UpstreamUnreachable, match=message):
+            await up.probe_models(5)
+        await up.aclose()
+
+
+async def test_probe_models_resolves_through_the_loopback_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def addresses(host: str, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", addresses)
+    up = HttpUpstream(HttpUpstreamConfig("local", "http://localhost:80", ("m1",)))
+    with pytest.raises(UpstreamUnreachable, match="loopback only"):
+        await up.probe_models(5)
+    await up.aclose()
+
+
+async def test_probe_models_is_bounded_by_its_timeout() -> None:
+    from tests.serve_helpers import serve_on_loopback
+
+    async def slow(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            await asyncio.sleep(5)
+
+    with serve_on_loopback(lambda port: slow) as port:
+        up = HttpUpstream(HttpUpstreamConfig("local", f"http://127.0.0.1:{port}", ("m1",)))
+        with pytest.raises(UpstreamUnreachable, match="TimeoutError"):
+            await up.probe_models(0.2)
+        await up.aclose()

@@ -211,3 +211,25 @@ def test_doctor_exits_1_when_a_check_fails(
 
 def test_the_console_script_target_exists() -> None:
     assert callable(cli.main)
+
+
+def test_doctor_turns_an_expected_error_into_a_message_and_exit_1(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(path: Path | None, *, environ: Any, **kw: Any) -> list[Check]:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(doctor, "run_checks", boom)
+    result = runner.invoke(cli.app, ["doctor"])
+    assert result.exit_code == 1
+    assert result.stderr == "liteaicli: Permission denied\n"
+
+
+def test_doctor_checks_the_state_dir_the_layer_names_at_run_time(
+    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(doctor, "_fetch_models", lambda up: list(up.models))
+    state.mkdir(mode=0o755)
+    state.chmod(0o755)
+    result = runner.invoke(cli.app, ["doctor", "--config", str(cfg)])
+    assert "[warn] state dir mode: mode is 755, expected 700" in result.stdout

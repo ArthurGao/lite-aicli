@@ -1190,3 +1190,23 @@ def test_the_transport_refuses_a_scrubbed_options_env_when_built() -> None:
 
     with pytest.raises(RuntimeError, match="CLAUDE_CODE_PLUGIN_DIRS"):
         ScrubbedEnvTransport("p", options)
+
+
+def test_scrubbed_env_is_what_the_childs_environment_keeps() -> None:
+    from lite_aicli.drivers.claude.runner import scrubbed_env
+
+    environ = {
+        "PATH": "/bin",
+        "ANTHROPIC_API_KEY": "k",
+        "ANTHROPIC_FOO": "x",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "CLAUDECODE": "1",
+        "CLAUDE_CODE_OAUTH_TOKEN": "t",
+        "CLAUDE_CONFIG_DIR": "/c",
+    }
+    assert scrubbed_env(environ) == {
+        "PATH": "/bin",
+        "CLAUDE_CODE_OAUTH_TOKEN": "t",
+        "CLAUDE_CONFIG_DIR": "/c",
+    }
+    assert "ANTHROPIC_API_KEY" in environ  # the input is not changed

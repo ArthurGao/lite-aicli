@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,6 @@ from lite_aicli import doctor
 from lite_aicli.doctor import Check, run_checks
 from lite_aicli.upstreams.config import HttpUpstreamConfig
 from tests.layer_fakes import at
-from tests.serve_helpers import serve_on_loopback
 
 CLI_PATH = "/fake/bin/claude"
 CLI_TOML = """
@@ -53,16 +53,20 @@ def by_name(checks: list[Check]) -> dict[str, Check]:
 
 
 class Runs:
-    def __init__(self, stdout: str, raises: BaseException | None = None) -> None:
+    def __init__(self, stdout: str, raises: BaseException | None = None, stderr: str = "") -> None:
         self.stdout = stdout
+        self.stderr = stderr
+        self.cwd_listing: list[str] | None = None
         self.raises = raises
         self.calls: list[tuple[list[str], dict[str, Any]]] = []
 
     def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append((args, kwargs))
+        cwd = kwargs["cwd"]
+        self.cwd_listing = os.listdir(cwd) if os.path.isdir(cwd) else None
         if self.raises is not None:
             raise self.raises
-        return subprocess.CompletedProcess(args, 0, stdout=self.stdout, stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout=self.stdout, stderr=self.stderr)
 
 
 @pytest.fixture
@@ -181,6 +185,10 @@ def test_auth_status_runs_with_the_drivers_scrubbed_environment(
     }
     assert kwargs["timeout"] == 15
     assert kwargs["cwd"] != os.getcwd()
+    assert kwargs["cwd"] != tempfile.gettempdir()
+    assert Path(kwargs["cwd"]).name.startswith("liteaicli-doctor-")
+    assert runs.cwd_listing == []  # fresh and empty when the child starts
+    assert not Path(kwargs["cwd"]).exists()  # and gone afterwards
     assert kwargs["capture_output"] is True
 
 
@@ -288,70 +296,33 @@ def test_an_unreachable_http_upstream_fails_naming_the_error_type_only(tmp_path:
     )
 
 
-def models_app(status: int, payload: object, seen: list[dict[str, Any]]) -> Callable[[int], Any]:
-    async def app(scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            return
-        seen.append(
-            {
-                "method": scope["method"],
-                "path": scope["path"],
-                "auth": dict(scope["headers"]).get(b"authorization"),
-            }
-        )
-        body = json.dumps(payload).encode()
-        await send(
-            {
-                "type": "http.response.start",
-                "status": status,
-                "headers": [(b"content-type", b"application/json")],
-            }
-        )
-        await send({"type": "http.response.body", "body": body})
-
-    return lambda port: app
-
-
-def test_the_real_fetch_gets_v1_models_over_loopback_with_the_key(
+def test_fetch_models_is_the_upstreams_probe_with_a_five_second_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[dict[str, Any]] = []
-    payload = {"data": [{"id": "m1"}, {"id": "m2"}]}
-    monkeypatch.setenv("LOCAL_KEY", "k-1")
-    with serve_on_loopback(models_app(200, payload, seen)) as port:
-        cfg = HttpUpstreamConfig(
-            "local", f"http://127.0.0.1:{port}", ("m1",), api_key_env="LOCAL_KEY"
-        )
-        assert doctor._fetch_models(cfg) == ["m1", "m2"]
-    assert seen == [{"method": "GET", "path": "/v1/models", "auth": b"Bearer k-1"}]
-
-
-def test_the_real_fetch_refuses_a_non_ok_status_and_a_bad_body() -> None:
-    seen: list[dict[str, Any]] = []
-    with serve_on_loopback(models_app(503, {"data": []}, seen)) as port:
-        cfg = HttpUpstreamConfig("local", f"http://127.0.0.1:{port}", ("m1",))
-        with pytest.raises(doctor.FetchError, match="status 503"):
-            doctor._fetch_models(cfg)
-    with serve_on_loopback(models_app(200, {"data": "x"}, seen)) as port:
-        cfg = HttpUpstreamConfig("local", f"http://127.0.0.1:{port}", ("m1",))
-        with pytest.raises(doctor.FetchError, match="not a model list"):
-            doctor._fetch_models(cfg)
-
-
-def test_the_real_fetch_resolves_through_the_loopback_rule(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def not_loopback(self: Any) -> str:
-        from lite_aicli.upstreams.errors import UpstreamUnreachable
-
-        raise UpstreamUnreachable("refused: its host does not resolve to loopback only")
-
     from lite_aicli.upstreams.http import HttpUpstream
 
-    monkeypatch.setattr(HttpUpstream, "_resolve", not_loopback)
+    seen: list[tuple[str, float]] = []
+
+    async def probe(self: HttpUpstream, timeout_s: float) -> list[str]:
+        seen.append((self.name, timeout_s))
+        return ["m1"]
+
+    monkeypatch.setattr(HttpUpstream, "probe_models", probe)
     cfg = HttpUpstreamConfig("local", "http://127.0.0.1:9", ("m1",))
-    with pytest.raises(Exception, match="loopback only"):
-        doctor._fetch_models(cfg)
+    assert doctor._fetch_models(cfg) == ["m1"]
+    assert seen == [("local", 5)]
+
+
+def test_an_upstream_error_message_is_shown_as_is(tmp_path: Path) -> None:
+    from lite_aicli.upstreams.errors import UpstreamUnreachable
+
+    def refused(c: HttpUpstreamConfig) -> list[str]:
+        raise UpstreamUnreachable("upstream 'local' answered status 503")
+
+    check = http_checks(tmp_path, refused)["local: /v1/models"]
+    assert check == Check(
+        "local: /v1/models", "fail", "GET /v1/models failed: upstream 'local' answered status 503"
+    )
 
 
 def test_status_report_shows_today_against_the_caps_and_the_last_five_lines(
@@ -399,3 +370,62 @@ def test_status_report_with_nothing_used(tmp_path: Path) -> None:
         "last requests: none",
         "connector: not built yet",
     ]
+
+
+@pytest.mark.parametrize("plan", ["max\nOK", "pro\x1b[31m", "x" * 200, 5, None])
+def test_a_plan_name_that_is_not_plain_prints_a_question_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_found: None, plan: object
+) -> None:
+    auth(monkeypatch, {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": plan})
+    checks = by_name(
+        run_checks(write_config(tmp_path, CLI_TOML), environ={}, state_dir=state_dir(tmp_path))
+    )
+    assert checks["sub: claude login"].detail == "logged in via claude.ai (?)"
+
+
+def test_the_childs_stderr_is_never_echoed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_found: None
+) -> None:
+    runs = Runs('{"loggedIn": false}', stderr="SECRET-TOKEN-IN-STDERR")
+    monkeypatch.setattr(subprocess, "run", runs)
+    checks = run_checks(write_config(tmp_path, CLI_TOML), environ={}, state_dir=state_dir(tmp_path))
+    assert "SECRET-TOKEN-IN-STDERR" not in json.dumps([(c.name, c.detail) for c in checks])
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "[" * 30000 + "]" * 30000,  # under the size cap, deep enough for RecursionError
+        "[" * 100000 + "]" * 100000,
+        "[" + "0," * 500_000 + "0]",
+        " " * 70_000 + "{}",
+    ],
+)
+def test_a_hostile_status_output_fails_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_found: None, out: str
+) -> None:
+    monkeypatch.setattr(subprocess, "run", Runs(out))
+    checks = by_name(
+        run_checks(write_config(tmp_path, CLI_TOML), environ={}, state_dir=state_dir(tmp_path))
+    )
+    assert checks["sub: claude login"].status == "fail"
+    assert checks["sub: claude login"].detail.startswith("`claude auth status` failed")
+
+
+def test_status_report_prints_only_plain_log_fields(tmp_path: Path) -> None:
+    from lite_aicli.upstreams.config import parse
+    from lite_aicli.upstreams.log import LogEntry, UsageLog
+
+    cfg = parse(
+        {"upstreams": {"a": {"kind": "http", "base_url": "http://127.0.0.1:1", "models": ["m"]}}}
+    )
+    state = state_dir(tmp_path)
+    UsageLog(state).write(LogEntry("t\nforged", "a\x1b[2J", "m" * 65, 200, 0.1, 5, False))
+    with (state / "log.jsonl").open("a") as fh:
+        fh.write(
+            '{"time":"ok","upstream":"a","model":"m","status":"x\\ny","duration_s":0,'
+            '"tokens":"\\u001b[0m","tokens_estimated":true}\n'
+        )
+    lines = doctor.status_report(cfg, state, lambda: at(29))
+    assert lines[2:4] == ["  ?  ?  ?  200  5 tokens", "  ok  a  m  ?  ? tokens"]
+    assert all(line.isprintable() for line in lines)

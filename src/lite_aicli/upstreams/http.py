@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import http.cookiejar
 import ipaddress
+import json
 import os
 import socket
 from collections.abc import AsyncIterator, Mapping
@@ -17,6 +18,7 @@ from lite_aicli.upstreams.config import HttpUpstreamConfig, url_parts
 from lite_aicli.upstreams.errors import UpstreamLost, UpstreamUnreachable
 
 _PATH = "/v1/chat/completions"
+_PROBE_LIMIT = 1_048_576
 
 
 def _is_loopback(address: str) -> bool:
@@ -24,6 +26,16 @@ def _is_loopback(address: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip.is_loopback
+
+
+def _model_ids(name: str, body: bytes) -> list[str]:
+    try:
+        ids = [item["id"] for item in json.loads(body)["data"]]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        ids = None
+    if ids is None or not all(isinstance(i, str) for i in ids):
+        raise UpstreamUnreachable(f"upstream {name!r} answered something that is not a model list")
+    return ids
 
 
 class _NoCookies(http.cookiejar.CookieJar):
@@ -143,6 +155,49 @@ class HttpUpstream:
             chunks=self._chunks(response),
             _close=response.aclose,
         )
+
+    async def probe_models(self, timeout_s: float) -> list[str]:
+        """`GET {base_url}/v1/models` under the same loopback rules as `open`; the model ids.
+
+        The reply is read to at most 1 MiB. Every failure is an `UpstreamUnreachable` whose message
+        carries no upstream text.
+        """
+        headers = self._headers({})
+        headers["Accept"] = "application/json"
+        extensions: dict[str, Any] = {}
+        if self._scheme == "https":
+            extensions["sni_hostname"] = self._host
+        base = self._path[: -len(_PATH)]
+        body = bytearray()
+        try:
+            async with asyncio.timeout(timeout_s):
+                address = await self._resolve()
+                literal = f"[{address}]" if ":" in address else address
+                url = f"{self._scheme}://{literal}:{self._port}{base}/v1/models"
+                request = self._client.build_request(
+                    "GET", url, headers=headers, extensions=extensions
+                )
+                response = await self._client.send(request, stream=True)
+                try:
+                    if response.status_code != 200:
+                        raise UpstreamUnreachable(
+                            f"upstream {self.name!r} answered status {response.status_code}"
+                        )
+                    async for chunk in response.aiter_raw():
+                        body += chunk
+                        if len(body) > _PROBE_LIMIT:
+                            raise UpstreamUnreachable(
+                                f"upstream {self.name!r} answered more than 1 MiB"
+                            )
+                finally:
+                    await response.aclose()
+        except UpstreamUnreachable:
+            raise
+        except Exception as exc:  # message names the type only: it may echo header values
+            raise UpstreamUnreachable(
+                f"upstream {self.name!r} unreachable ({type(exc).__name__})"
+            ) from exc
+        return _model_ids(self.name, bytes(body))
 
     async def _chunks(self, response: httpx.Response) -> AsyncIterator[bytes]:
         try:

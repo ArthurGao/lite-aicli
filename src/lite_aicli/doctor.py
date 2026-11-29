@@ -19,25 +19,25 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from lite_aicli.upstreams import layer
 from lite_aicli.upstreams.config import (
     CliUpstreamConfig,
     Config,
     HttpUpstreamConfig,
     default_path,
     load,
-    url_parts,
 )
 from lite_aicli.upstreams.errors import AicliError, ConfigError
-from lite_aicli.upstreams.layer import default_state_dir
 from lite_aicli.upstreams.log import read_tail
 from lite_aicli.upstreams.usage import UsageStore
 
 STATUS_TIMEOUT_S = 15
 MODELS_TIMEOUT_S = 5
-_MODELS_LIMIT = 1_048_576
+_STATUS_LIMIT = 65_536
 # `claude auth status` authMethod values that are the subscription (bundled CLI 2.1.310): a
 # claude.ai login, or CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`). The others bill per token.
 SUBSCRIPTION_AUTH_METHODS = frozenset({"claude.ai", "oauth_token"})
+_PLAIN = re.compile(r"^[A-Za-z0-9_.:+-]{1,64}$")
 _LABEL = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")  # what a method or plan name looks like
 _NO_EXTRA = "claude extra not installed"
 
@@ -47,10 +47,6 @@ class Check:
     name: str
     status: Literal["ok", "warn", "fail"]
     detail: str
-
-
-class FetchError(Exception):
-    """The `/v1/models` answer was unusable; the message is ours and carries no upstream text."""
 
 
 def _mode(path: Path, expected: int, name: str, missing: str | None = None) -> Check:
@@ -83,20 +79,24 @@ def _cli_path() -> str | None:
 
 
 def _auth_status(cli: str, environ: Mapping[str, str]) -> Any:
-    from lite_aicli.drivers.claude.runner import _scrubbed
+    from lite_aicli.drivers.claude.runner import scrubbed_env
 
-    # The same scrubbed environment the driver's child gets, so the answer matches it.
-    env = {k: v for k, v in environ.items() if not _scrubbed(k)}
-    done = subprocess.run(
-        [cli, "auth", "status", "--json"],
-        env=env,
-        cwd=tempfile.gettempdir(),
-        capture_output=True,
-        text=True,
-        timeout=STATUS_TIMEOUT_S,
-        check=False,
-    )
-    return json.loads(done.stdout)
+    # The same scrubbed environment the driver's child gets, so the answer matches it. The child
+    # runs in a fresh private directory: it reads project settings from its working directory.
+    with tempfile.TemporaryDirectory(prefix="liteaicli-doctor-") as cwd:
+        done = subprocess.run(
+            [cli, "auth", "status", "--json"],
+            env=scrubbed_env(environ),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=STATUS_TIMEOUT_S,
+            check=False,
+        )
+    out = done.stdout if isinstance(done.stdout, str) else ""
+    if len(out) > _STATUS_LIMIT:
+        raise ValueError("unexpected output")
+    return json.loads(out)
 
 
 def _label(value: object) -> str:
@@ -116,7 +116,7 @@ def _cli_checks(up: CliUpstreamConfig, environ: Mapping[str, str]) -> list[Check
     checks = [Check(cli_name, "ok", cli)]
     try:
         status = _auth_status(cli, environ)
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
         detail = f"`claude auth status` failed ({type(exc).__name__})"
         return [*checks, Check(login_name, "fail", detail)]
     if not isinstance(status, dict):
@@ -134,7 +134,7 @@ def _cli_checks(up: CliUpstreamConfig, environ: Mapping[str, str]) -> list[Check
 
 def _scrubbed_env_checks(environ: Mapping[str, str]) -> list[Check]:
     try:
-        from lite_aicli.drivers.claude.runner import _scrubbed
+        from lite_aicli.drivers.claude.runner import scrubbed_env
     except ModuleNotFoundError as exc:
         if (exc.name or "").split(".")[0] != "claude_agent_sdk":
             raise
@@ -143,68 +143,31 @@ def _scrubbed_env_checks(environ: Mapping[str, str]) -> list[Check]:
         "set in this environment; the driver strips it, but other Claude tools would use it "
         "(API billing, another endpoint or other settings)"
     )
-    names = [n for n in sorted(environ) if environ[n] and _scrubbed(n)]
-    return [Check(f"env {n}", "warn", detail) for n in names]
+    kept = scrubbed_env(environ)
+    return [
+        Check(f"env {n}", "warn", detail) for n in sorted(environ) if environ[n] and n not in kept
+    ]
 
 
 def _fetch_models(up: HttpUpstreamConfig) -> list[str]:
-    """`GET {base_url}/v1/models` through the `http` upstream's loopback rules; the model ids."""
-    return asyncio.run(_fetch_models_async(up))
+    """The model ids `GET /v1/models` lists, reached as a request would reach the server."""
+    return asyncio.run(_probe(up))
 
 
-async def _fetch_models_async(up: HttpUpstreamConfig) -> list[str]:
-    # The upstream's private resolver and header builder are shared on purpose: the doctor must
-    # reach the server exactly as a request would (verified: lite_aicli.upstreams.http).
+async def _probe(up: HttpUpstreamConfig) -> list[str]:
     from lite_aicli.upstreams.http import HttpUpstream
 
     upstream = HttpUpstream(up)
     try:
-        async with asyncio.timeout(MODELS_TIMEOUT_S):
-            parts = url_parts(up.base_url, "base_url")
-            address = await upstream._resolve()
-            literal = f"[{address}]" if ":" in address else address
-            port = parts.port or (443 if parts.scheme == "https" else 80)
-            url = f"{parts.scheme}://{literal}:{port}{parts.path.rstrip('/')}/v1/models"
-            headers = upstream._headers({})
-            extensions: dict[str, Any] = {}
-            if parts.scheme == "https":
-                extensions["sni_hostname"] = parts.hostname
-            request = upstream._client.build_request(
-                "GET", url, headers=headers, extensions=extensions
-            )
-            response = await upstream._client.send(request, stream=True)
-            try:
-                if response.status_code != 200:
-                    raise FetchError(f"answered status {response.status_code}")
-                body = bytearray()
-                async for chunk in response.aiter_raw():
-                    body += chunk
-                    if len(body) > _MODELS_LIMIT:
-                        raise FetchError("answered more than 1 MiB")
-            finally:
-                await response.aclose()
+        return await upstream.probe_models(MODELS_TIMEOUT_S)
     finally:
         await upstream.aclose()
-    return _model_ids(bytes(body))
-
-
-def _model_ids(body: bytes) -> list[str]:
-    try:
-        data = json.loads(body)["data"]
-        ids = [item["id"] for item in data]
-    except (ValueError, KeyError, TypeError, RecursionError):
-        raise FetchError("answered something that is not a model list") from None
-    if not all(isinstance(i, str) for i in ids):
-        raise FetchError("answered something that is not a model list")
-    return ids
 
 
 def _http_check(up: HttpUpstreamConfig, models: Callable[[HttpUpstreamConfig], list[str]]) -> Check:
     name = f"{up.name}: /v1/models"
     try:
         listed = set(models(up))
-    except FetchError as exc:
-        return Check(name, "fail", f"GET /v1/models {exc}")
     except AicliError as exc:
         return Check(name, "fail", f"GET /v1/models failed: {exc.message}")
     except Exception as exc:  # the message may echo upstream text: name the type only
@@ -231,7 +194,7 @@ def run_checks(
         Check("config", "ok", str(path)),
         _mode(path, 0o600, "config file mode"),
         _mode(
-            state_dir if state_dir is not None else default_state_dir(),
+            state_dir if state_dir is not None else layer.default_state_dir(),
             0o700,
             "state dir mode",
             "not created yet (created on first use)",
@@ -248,6 +211,12 @@ def run_checks(
     if has_cli:
         checks += _scrubbed_env_checks(environ)
     return checks
+
+
+def _safe(value: object) -> str:
+    """A log field as printed: only plain tokens, never control or escape characters."""
+    text = str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+    return text if isinstance(text, str) and _PLAIN.fullmatch(text) else "?"
 
 
 def _cap(value: int | None) -> str:
@@ -267,7 +236,11 @@ def status_report(config: Config, state_dir: Path, clock: Callable[[], datetime]
     else:
         lines.append("last requests:")
         for e in tail:
-            tokens = f"~{e.tokens}" if e.tokens_estimated else str(e.tokens)
-            lines.append(f"  {e.time}  {e.upstream}  {e.model}  {e.status}  {tokens} tokens")
+            tokens = _safe(e.tokens)
+            if e.tokens_estimated and tokens != "?":
+                tokens = f"~{tokens}"
+            fields = (e.time, e.upstream, e.model, e.status)
+            shown = "  ".join(_safe(f) for f in fields)
+            lines.append(f"  {shown}  {tokens} tokens")
     lines.append("connector: not built yet")
     return lines

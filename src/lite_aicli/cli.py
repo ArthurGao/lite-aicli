@@ -87,7 +87,8 @@ def status(config: ConfigOption = None) -> None:
 @app.command("doctor")
 def doctor_command(config: ConfigOption = None) -> None:
     """Check the configuration, the files' modes and each upstream; exit 1 if a check fails."""
-    checks = doctor.run_checks(config, environ=os.environ)
+    with _expected_errors():
+        checks = doctor.run_checks(config, environ=os.environ)
     for check in checks:
         typer.echo(f"{f'[{check.status}]':<6} {check.name}: {check.detail}")
     if any(check.status == "fail" for check in checks):

@@ -28,7 +28,14 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Collection,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -154,6 +161,11 @@ class ScrubbedEnvTransport(SubprocessCLITransport):
         # The SDK probes `claude -v` before every spawn, without the env scrub above and inside
         # our concurrency slot. It runs its own bundled, version-matched CLI, so skip the probe.
         return None
+
+
+def scrubbed_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """`environ` without the names the driver's child never sees (the same predicate)."""
+    return {k: v for k, v in environ.items() if not _scrubbed(k)}
 
 
 def _refuse_scrubbed_options_env(options: ClaudeAgentOptions) -> None:
