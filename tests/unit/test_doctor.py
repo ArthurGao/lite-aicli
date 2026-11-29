@@ -84,7 +84,8 @@ def test_a_clean_setup_is_all_ok(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_found: None
 ) -> None:
     auth(monkeypatch, {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"})
-    cfg = write_config(tmp_path, CLI_TOML)
+    # B5: a clean setup has a daily cap (without one, doctor warns)
+    cfg = write_config(tmp_path, CLI_TOML + "[limits]\ndaily_requests = 100\n")
     checks = run_checks(cfg, environ={"PATH": "/bin"}, state_dir=state_dir(tmp_path))
     assert [(c.name, c.status) for c in checks] == [
         ("config", "ok"),
@@ -197,8 +198,9 @@ def test_scrubbed_variables_in_the_environment_warn_by_name_only(
 ) -> None:
     auth(monkeypatch, {"loggedIn": True, "authMethod": "claude.ai"})
     environ = {"ANTHROPIC_API_KEY": "sk-secret", "CLAUDE_CODE_USE_VERTEX": "1", "EMPTY": ""}
+    capped = CLI_TOML + "[limits]\ndaily_tokens = 1000\n"  # B5: no "no daily cap" warning
     checks = run_checks(
-        write_config(tmp_path, CLI_TOML), environ=environ, state_dir=state_dir(tmp_path)
+        write_config(tmp_path, capped), environ=environ, state_dir=state_dir(tmp_path)
     )
     warns = [c for c in checks if c.status == "warn"]
     assert [c.name for c in warns] == ["env ANTHROPIC_API_KEY", "env CLAUDE_CODE_USE_VERTEX"]
@@ -429,3 +431,24 @@ def test_status_report_prints_only_plain_log_fields(tmp_path: Path) -> None:
     lines = doctor.status_report(cfg, state, lambda: at(29))
     assert lines[2:4] == ["  ?  ?  ?  200  5 tokens", "  ok  a  m  ?  ? tokens"]
     assert all(line.isprintable() for line in lines)
+
+
+# --- final fix wave B5 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("limits", "warned"),
+    [
+        ("", True),
+        ("[limits]\nmax_reply_bytes = 2048\n", True),
+        ("[limits]\ndaily_requests = 10\n", False),
+        ("[limits]\ndaily_tokens = 1000\n", False),
+    ],
+)
+def test_no_daily_cap_warns(tmp_path: Path, limits: str, warned: bool) -> None:
+    cfg = write_config(tmp_path, HTTP_TOML + limits)
+    checks = run_checks(
+        cfg, environ={}, state_dir=state_dir(tmp_path), models=lambda c: ["m1", "m2"]
+    )
+    caps = [c for c in checks if c.name == "daily caps"]
+    assert caps == ([Check("daily caps", "warn", "no daily cap set")] if warned else [])

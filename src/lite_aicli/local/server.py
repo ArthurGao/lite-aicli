@@ -34,12 +34,15 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from lite_aicli.upstreams.base import UpstreamReply, reply_header_allowed
-from lite_aicli.upstreams.errors import AicliError
+from lite_aicli.upstreams.errors import AicliError, error_body
 from lite_aicli.upstreams.layer import UPSTREAM_HEADER, Upstreams
 
 DEFAULT_PORT = 8761
 MAX_BODY_BYTES = 8 * 1024 * 1024
-LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+BODY_TIMEOUT_S = 30.0  # the whole request body must arrive within this
+LIMIT_CONCURRENCY = 64  # uvicorn answers 503 past this many connections and tasks
+KEEP_ALIVE_S = 5
+LOOPBACK_HOSTS = ("127.0.0.1", "::1")  # literals only: a name may resolve anywhere
 TOKEN_WARNING = (
     "liteaicli serve: LITEAICLI_LOCAL_TOKEN is not set; any program on this computer can use "
     "this endpoint (and the subscription behind it)."
@@ -62,21 +65,43 @@ class StreamBrokeOff(Exception):
     """Raised from the app when a reply fails after its response started, to cut the connection."""
 
 
-def _error_body(message: str, type_: str) -> bytes:
-    error = {"message": message, "type": type_, "param": None, "code": None}
-    return json.dumps({"error": error}).encode()
+class _DropBrokenStreams(logging.Filter):
+    """Drops uvicorn's "Exception in ASGI application" record for a `StreamBrokeOff`.
+
+    uvicorn 0.55.0 (h11 and httptools) logs any exception from the app with its traceback and then
+    closes the transport; returning without completing the response would close it too, but logs
+    an error line of its own. The cut is expected and already logged here as one warning line.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return not isinstance(exc, StreamBrokeOff)
+
+
+_DROP_BROKEN_STREAMS = _DropBrokenStreams()
+
+
+def _quiet_broken_streams() -> None:
+    # A logger's filters survive uvicorn's dictConfig (it replaces handlers, adds filters only).
+    logger = logging.getLogger("uvicorn.error")
+    if _DROP_BROKEN_STREAMS not in logger.filters:
+        logger.addFilter(_DROP_BROKEN_STREAMS)
 
 
 async def _send_json(
-    send: Send, status: int, payload: bytes, extra: tuple[tuple[bytes, bytes], ...] = ()
+    send: Send,
+    status: int,
+    payload: dict[str, Any],
+    extra: tuple[tuple[bytes, bytes], ...] = (),
 ) -> None:
+    data = json.dumps(payload).encode()
     headers = [
         (b"content-type", b"application/json"),
-        (b"content-length", str(len(payload)).encode()),
+        (b"content-length", str(len(data)).encode()),
         *extra,
     ]
     await send({"type": "http.response.start", "status": status, "headers": headers})
-    await send({"type": "http.response.body", "body": payload, "more_body": False})
+    await send({"type": "http.response.body", "body": data, "more_body": False})
 
 
 async def _send_error(
@@ -86,7 +111,7 @@ async def _send_error(
     type_: str = _INVALID,
     extra: tuple[tuple[bytes, bytes], ...] = (),
 ) -> None:
-    await _send_json(send, status, _error_body(message, type_), extra)
+    await _send_json(send, status, error_body(message, type_), extra)
 
 
 def _values(scope: Scope, name: bytes) -> list[bytes]:
@@ -130,6 +155,9 @@ class _Guard:
                 extra=((b"www-authenticate", b"Bearer"),),
             )
             return
+        if scope["method"] == "POST" and not _is_json(scope):
+            await _send_error(send, 415, "the request body must be application/json")
+            return
         lengths = _values(scope, b"content-length")
         try:
             declared = [int(v) for v in lengths]
@@ -142,9 +170,13 @@ class _Guard:
             await _send_error(send, 413, "the request body is larger than 8 MiB")
             return
         try:
-            body = await _read_body(receive)
+            with anyio.fail_after(BODY_TIMEOUT_S):
+                body = await _read_body(receive)
         except _TooLarge:
             await _send_error(send, 413, "the request body is larger than 8 MiB")
+            return
+        except TimeoutError:
+            await _send_error(send, 408, "the request body did not arrive in time")
             return
         if body is None:  # the client went away while sending
             return
@@ -159,6 +191,14 @@ class _Guard:
         if not sep or scheme.lower() != b"bearer":
             return False
         return hmac.compare_digest(given, self._token)
+
+
+def _is_json(scope: Scope) -> bool:
+    """Exactly one Content-Type, `application/json` with or without parameters."""
+    values = _values(scope, b"content-type")
+    if len(values) != 1:
+        return False
+    return values[0].split(b";", 1)[0].strip().lower() == b"application/json"
 
 
 class _TooLarge(Exception):
@@ -209,28 +249,36 @@ class _ChatCompletions:
             await _send_error(send, 400, f"the {UPSTREAM_HEADER} header is repeated")
             return
         upstream = names[0].decode("latin-1") if names else None
+        # The watcher runs from before `open`: a non-streamed call runs entirely inside it, and a
+        # client that leaves meanwhile cancels it (the layer logs it as cancelled).
+        reply: UpstreamReply | None = None
+        broke = False
         try:
-            reply = await self._layer.open(body, upstream=upstream)
-        except AicliError as exc:
-            await _send_json(send, exc.status, json.dumps(exc.body()).encode())
-            return
-        except Exception as exc:
-            _log.error("unexpected error opening a request (%s)", type(exc).__name__)
-            await _send_error(send, 500, "internal error", "liteaicli_error")
-            return
-        try:
-            broke = False
             async with anyio.create_task_group() as tg:
                 tg.start_soon(_watch_disconnect, receive, tg.cancel_scope)
                 try:
-                    broke = await _pump(reply, send)
+                    reply = await self._open(body, upstream, send)
+                    if reply is not None:
+                        broke = await _pump(reply, send)
                 finally:
                     tg.cancel_scope.cancel()
         finally:
-            with anyio.CancelScope(shield=True):
-                await reply.aclose()
+            if reply is not None:
+                with anyio.CancelScope(shield=True):
+                    await reply.aclose()
         if broke:
             raise StreamBrokeOff("the reply broke off after the response started") from None
+
+    async def _open(self, body: bytes, upstream: str | None, send: Send) -> UpstreamReply | None:
+        """The layer's reply, or None once an error reply has been sent."""
+        try:
+            return await self._layer.open(body, upstream=upstream)
+        except AicliError as exc:
+            await _send_json(send, exc.status, exc.body())
+        except Exception as exc:
+            _log.error("unexpected error opening a request (%s)", type(exc).__name__)
+            await _send_error(send, 500, "internal error", "liteaicli_error")
+        return None
 
 
 async def _watch_disconnect(receive: Receive, scope: anyio.CancelScope) -> None:
@@ -251,12 +299,21 @@ def _reply_headers(reply: UpstreamReply) -> list[tuple[bytes, bytes]]:
     return headers
 
 
-async def _pump(reply: UpstreamReply, send: Send) -> bool:
-    """Send the reply as it arrives; True when it failed after the response started.
+def _is_sse(reply: UpstreamReply) -> bool:
+    content_type = reply.headers.get("content-type", "")
+    return content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
 
-    The response starts with the first non-empty chunk, so a failure before any byte (an
-    `OverLimit` on the first chunk, a lost upstream) is still a clean error reply.
+
+async def _pump(reply: UpstreamReply, send: Send) -> bool:
+    """Send the reply; True when it failed after the response started.
+
+    An event stream is sent as it arrives, starting with its first non-empty chunk, so a failure
+    before any byte (an `OverLimit` on the first chunk, a lost upstream) is still a clean error
+    reply. Any other reply is held whole first (the layer bounds it by `max_reply_bytes`), so
+    every failure of it is a clean error reply.
     """
+    if not _is_sse(reply):
+        return await _send_whole(reply, send)
     started = False
 
     async def start() -> None:
@@ -281,11 +338,7 @@ async def _pump(reply: UpstreamReply, send: Send) -> bool:
         if started:
             _log.warning("a reply broke off after the response started (%s)", type(exc).__name__)
             return True
-        if isinstance(exc, AicliError):
-            await _send_json(send, exc.status, json.dumps(exc.body()).encode())
-        else:
-            _log.error("unexpected error reading a reply (%s)", type(exc).__name__)
-            await _send_error(send, 500, "internal error", "liteaicli_error")
+        await _send_failure(send, exc)
         return False
     if not started:
         await start()
@@ -293,10 +346,30 @@ async def _pump(reply: UpstreamReply, send: Send) -> bool:
     return False
 
 
+async def _send_whole(reply: UpstreamReply, send: Send) -> bool:
+    try:
+        payload = b"".join([chunk async for chunk in reply.chunks])
+    except Exception as exc:
+        await _send_failure(send, exc)
+        return False
+    headers = [*_reply_headers(reply), (b"content-length", str(len(payload)).encode())]
+    await send({"type": "http.response.start", "status": reply.status, "headers": headers})
+    await send({"type": "http.response.body", "body": payload, "more_body": False})
+    return False
+
+
+async def _send_failure(send: Send, exc: Exception) -> None:
+    if isinstance(exc, AicliError):
+        await _send_json(send, exc.status, exc.body())
+    else:
+        _log.error("unexpected error reading a reply (%s)", type(exc).__name__)
+        await _send_error(send, 500, "internal error", "liteaicli_error")
+
+
 async def _http_error(request: Request, exc: Exception) -> Response:
     assert isinstance(exc, HTTPException)
     message = {404: "not found", 405: "method not allowed"}.get(exc.status_code, exc.detail)
-    return JSONResponse(json.loads(_error_body(message, _INVALID)), status_code=exc.status_code)
+    return JSONResponse(error_body(message, _INVALID), status_code=exc.status_code)
 
 
 def create_app(
@@ -305,6 +378,7 @@ def create_app(
     """The endpoint for `port` (the Host check names it). The caller owns `upstreams`."""
     if local_token is not None and not local_token:
         raise ValueError("local_token must be None or a non-empty string")
+    _quiet_broken_streams()
 
     async def models(request: Request) -> Response:
         return JSONResponse({"object": "list", "data": upstreams.models()})
@@ -328,9 +402,14 @@ def run(
     port: int = DEFAULT_PORT,
     local_token: str | None = None,
 ) -> None:
-    """Serve on loopback until stopped, then close `upstreams`. Any other host is a ValueError."""
+    """Serve on loopback until stopped, then close `upstreams`.
+
+    A host other than 127.0.0.1 or ::1, or a port outside 1..65535, is a ValueError.
+    """
     if host not in LOOPBACK_HOSTS:
         raise ValueError(f"serve binds loopback only ({', '.join(LOOPBACK_HOSTS)})")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("the port must be in 1..65535")
     import uvicorn
 
     app = create_app(upstreams, port=port, local_token=local_token)
@@ -342,6 +421,8 @@ def run(
         port=port,
         proxy_headers=False,
         server_header=False,
+        limit_concurrency=LIMIT_CONCURRENCY,
+        timeout_keep_alive=KEEP_ALIVE_S,
         # uvicorn's default logging: startup lines and one access line per request
         # (method, path, status); never a header value or a body.
     )

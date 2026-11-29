@@ -8,6 +8,11 @@ from __future__ import annotations
 from typing import Any
 
 
+def error_body(message: str, type: str) -> dict[str, Any]:
+    """The OpenAI-shaped error body every entrance answers with."""
+    return {"error": {"message": message, "type": type, "param": None, "code": None}}
+
+
 class AicliError(Exception):
     """A failure the entrances turn into an OpenAI-shaped error reply."""
 
@@ -19,7 +24,7 @@ class AicliError(Exception):
         self.message = message
 
     def body(self) -> dict[str, Any]:
-        return {"error": {"message": self.message, "type": self.type, "param": None, "code": None}}
+        return error_body(self.message, self.type)
 
 
 class BadRequest(AicliError):

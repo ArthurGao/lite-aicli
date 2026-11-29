@@ -100,19 +100,23 @@ def url_parts(value: str, key: str) -> SplitResult:
     return parts
 
 
-def _loopback(parts: SplitResult) -> bool:
-    host = parts.hostname
-    if not host:
-        return False
-    if host == "localhost":
-        return True
+def ip_is_loopback(text: str) -> bool:
+    """Whether `text` is a loopback IP address (an IPv6 zone is ignored; an IPv4-mapped address is
+    judged by its IPv4 part). Anything that is not an IP address is False."""
     try:
-        ip = ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(text.split("%", 1)[0])
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip.is_loopback
+
+
+def _loopback(parts: SplitResult) -> bool:
+    host = parts.hostname
+    if not host:
+        return False
+    return host == "localhost" or ip_is_loopback(host)
 
 
 def loopback_host(url: str) -> bool:
@@ -193,6 +197,12 @@ def _upstream(name: str, body: Any) -> CliUpstreamConfig | HttpUpstreamConfig:
         raise _fail(f"{prefix}.base_url", "must be an http or https URL")
     if not _loopback(parts):
         raise _fail(f"{prefix}.base_url", "must point to a loopback host")
+    if parts.query or parts.fragment or "?" in base_url or "#" in base_url:
+        raise _fail(f"{prefix}.base_url", "must not carry a query or a fragment")
+    if parts.path.rstrip("/").lower().endswith("/v1"):
+        raise _fail(
+            f"{prefix}.base_url", "must not end in /v1 (base_url is the server root; /v1 is added)"
+        )
     raw_features = body.get("features", [])
     if not isinstance(raw_features, list) or not all(isinstance(f, str) for f in raw_features):
         raise _fail(f"{prefix}.features", "must be a list of feature names")

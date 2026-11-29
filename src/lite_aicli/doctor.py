@@ -200,6 +200,8 @@ def run_checks(
             "not created yet (created on first use)",
         ),
     ]
+    if config.limits.daily_requests is None and config.limits.daily_tokens is None:
+        checks.append(Check("daily caps", "warn", "no daily cap set"))
     fetch = models if models is not None else _fetch_models
     has_cli = False
     for up in config.upstreams:

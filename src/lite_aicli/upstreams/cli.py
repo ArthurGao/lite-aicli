@@ -3,24 +3,20 @@
 from __future__ import annotations
 
 import contextlib
-import json
 from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from lite_aicli.drivers.base import Driver, DriverError
-from lite_aicli.upstreams.base import UpstreamReply
+from lite_aicli.drivers.base import Driver, DriverError, StreamUsage
+from lite_aicli.drivers.wire import compact_json
+from lite_aicli.upstreams.base import IGNORED_HEADER, UpstreamReply
 from lite_aicli.upstreams.config import CliUpstreamConfig
-from lite_aicli.upstreams.errors import ConfigError, UpstreamLost
+from lite_aicli.upstreams.errors import ConfigError, UpstreamLost, error_body
+from lite_aicli.upstreams.sse import DATA, DONE
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-IGNORED_HEADER = "x-liteaicli-ignored-params"
-_DONE = b"data: [DONE]\n\n"
-
-
-def _json(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+_DONE = DATA + b" " + DONE + b"\n\n"
 
 
 def _build_claude_driver(config: CliUpstreamConfig) -> Driver:
@@ -45,7 +41,7 @@ def _build_claude_driver(config: CliUpstreamConfig) -> Driver:
 
 
 def _line(chunk: Mapping[str, Any]) -> bytes:
-    return b"data: " + _json(chunk) + b"\n\n"
+    return b"data: " + compact_json(chunk).encode() + b"\n\n"
 
 
 async def _closed_after(
@@ -64,6 +60,23 @@ def _closable(stream: Any) -> AsyncGenerator[dict[str, Any], None]:
 
 async def _one(chunk: bytes) -> AsyncIterator[bytes]:
     yield chunk
+
+
+def _substantive(item: Mapping[str, Any]) -> bool:
+    """A chunk with content, a tool-call delta, a finish reason, or no choices (usage); also any
+    chunk that is not shaped as a chat-completion chunk, which is passed on as it is."""
+    choices = item.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return True
+    for choice in choices:
+        if not isinstance(choice, Mapping):
+            return True
+        delta = choice.get("delta")
+        if choice.get("finish_reason") is not None or not isinstance(delta, Mapping):
+            return True
+        if delta.get("content") or delta.get("tool_calls"):
+            return True
+    return False
 
 
 class CliUpstream:
@@ -88,39 +101,46 @@ class CliUpstream:
         return headers
 
     def _error_reply(self, status: int, body: dict[str, Any]) -> UpstreamReply:
-        return UpstreamReply(status, {"content-type": "application/json"}, _one(_json(body)), None)
+        return UpstreamReply(
+            status, {"content-type": "application/json"}, _one(compact_json(body).encode()), None
+        )
 
     def _failure(self, exc: Exception) -> UpstreamReply:
         if isinstance(exc, DriverError):
             return self._error_reply(exc.status, exc.body())
-        body = {
-            "error": {
-                "message": f"upstream {self.name!r} failed ({type(exc).__name__})",
-                "type": "liteaicli_upstream_error",
-                "param": None,
-                "code": None,
-            }
-        }
-        return self._error_reply(502, body)
+        message = f"upstream {self.name!r} failed ({type(exc).__name__})"
+        return self._error_reply(502, error_body(message, "liteaicli_upstream_error"))
 
     async def open(self, body: bytes, parsed: Mapping[str, Any]) -> UpstreamReply:
         if parsed.get("stream") is True:
             return await self._open_stream(parsed)
         try:
-            data = _json(await self._driver.complete(parsed))
+            data = compact_json(await self._driver.complete(parsed)).encode()
         except Exception as exc:
             return self._failure(exc)
         return UpstreamReply(200, self._headers("application/json", parsed), _one(data), None)
 
     async def _open_stream(self, parsed: Mapping[str, Any]) -> UpstreamReply:
+        """Pull until the first chunk that carries something (see `_substantive`).
+
+        The role chunk a plain-text stream sends before its run starts is held with it, so a run
+        that fails before its first token (quota, the billing lock) is still a status reply.
+        """
         gen: AsyncGenerator[dict[str, Any], None] | None = None
+        usage = StreamUsage()
+        held: list[bytes] = []
         try:
-            gen = _closable(self._driver.stream(parsed))
-            try:
-                first = await gen.__anext__()
-            except StopAsyncIteration:
-                raise RuntimeError("the stream ended before its first chunk") from None
-            line = _line(first)
+            gen = _closable(self._driver.stream(parsed, usage=usage))
+            while True:
+                try:
+                    item = await gen.__anext__()
+                except StopAsyncIteration:
+                    if held:
+                        break  # ended after chunks that carry nothing: they are the reply
+                    raise RuntimeError("the stream ended before its first chunk") from None
+                held.append(_line(item))
+                if _substantive(item):
+                    break
         except Exception as exc:
             if gen is not None:
                 await gen.aclose()
@@ -132,16 +152,18 @@ class CliUpstream:
         return UpstreamReply(
             200,
             self._headers("text/event-stream", parsed),
-            self._chunks(gen, line),
+            self._chunks(gen, held),
             gen.aclose,
+            usage=lambda: usage.total_tokens,
         )
 
     async def _chunks(
-        self, gen: AsyncGenerator[dict[str, Any], None], first: bytes
+        self, gen: AsyncGenerator[dict[str, Any], None], held: list[bytes]
     ) -> AsyncIterator[bytes]:
         async with contextlib.aclosing(gen):
             try:
-                yield first
+                for line in held:
+                    yield line
                 async for item in gen:
                     yield _line(item)
             except DriverError as exc:

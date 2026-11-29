@@ -6,7 +6,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-REPLY_HEADERS = frozenset({"content-type", "retry-after", "x-liteaicli-ignored-params"})
+IGNORED_HEADER = "x-liteaicli-ignored-params"  # the request parameters an upstream ignored
+REPLY_HEADERS = frozenset({"content-type", "retry-after", IGNORED_HEADER})
 # plus any "x-llmgw-*"
 
 
@@ -22,12 +23,15 @@ class UpstreamReply:
     `chunks` raises `UpstreamLost` if the upstream breaks after the status. `aclose()` releases
     whatever backs the reply; it is idempotent and safe after the chunks ended or failed.
     One task consumes `chunks` and closes the reply; the two are not safe from several tasks.
+    `usage`, when set, returns the reply's total tokens once the chunks have ended (None when
+    the upstream does not know them): the layer prefers it to what it reads in the body.
     """
 
     status: int
     headers: dict[str, str]
     chunks: AsyncIterator[bytes]
     _close: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
+    usage: Callable[[], int | None] | None = field(default=None, repr=False)
 
     async def aclose(self) -> None:
         close, self._close = self._close, None

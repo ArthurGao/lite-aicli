@@ -1,10 +1,13 @@
 """The upstream layer (design §5.5): the one place the model list, features, concurrency, daily
 caps and the local log are applied, whichever entrance a request came through.
 
-In-flight estimates live in this process only. A second process on the same state dir (another
-`serve`, later a connector) is counted through the store's daily total, which is re-read at every
-arrival and at most every 250 ms while replies stream, but not through its requests still in flight.
-The daily request cap is checked and counted under the store's lock, so it holds across processes.
+With a daily token cap, every request holds a reservation in the usage file (one key each, shared
+by every process on the state dir): its body's estimate is reserved at arrival under the store's
+lock (refused when the day's tokens plus every live reservation would reach the cap), its running
+estimate is written back at most every 250 ms while it streams, and its final count replaces the
+reservation in one write at its end. Between writes this process counts its own flights from
+memory and other processes' from the last read. The daily request cap is checked and counted
+under the store's lock too, so both caps hold across processes.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +34,7 @@ from lite_aicli.upstreams.errors import (
     UsageUnavailable,
 )
 from lite_aicli.upstreams.log import LogEntry, UsageLog
+from lite_aicli.upstreams.sse import DATA, LINE_LIMIT, LineSplitter
 from lite_aicli.upstreams.usage import DayUsage, UsageStore, estimate_tokens
 
 _log = logging.getLogger(__name__)
@@ -37,9 +42,9 @@ _log = logging.getLogger(__name__)
 UpstreamConfig = CliUpstreamConfig | HttpUpstreamConfig
 
 UPSTREAM_HEADER = "X-LiteAICLI-Upstream"
-_LINE_LIMIT = 65_536  # an SSE line longer than this is skipped, never buffered
 _LOG_REPLY_LIMIT = 65_536
-_REREAD_S = 0.25  # how stale the day's total may be while replies stream
+_REREAD_S = 0.25  # how stale the day's total and the reservations may be while replies stream
+_TTL_MARGIN_S = 60.0  # a reservation outlives its upstream's timeout by this much
 
 
 def default_state_dir() -> Path:
@@ -88,6 +93,38 @@ def _total_tokens(obj: Any) -> int | None:
     return total
 
 
+# Top-level keys the layer or an upstream reads: a key equal to one of these after casefold() but
+# not exactly it would mean different things to different JSON readers, so it is refused.
+_READ_KEYS = ("model", "tools", "stream", "stream_options", "response_format", "messages")
+_FOLDED_READ_KEYS = {k.casefold(): k for k in _READ_KEYS}
+
+
+def _parse_body(body: bytes) -> dict[str, Any]:
+    """The request as a JSON object whose top-level keys are unique and unambiguous."""
+    last: list[tuple[str, Any]] = []
+
+    def pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal last
+        last = pairs  # objects close inner first: the top-level object's pairs come last
+        return dict(pairs)
+
+    try:
+        parsed = json.loads(body, object_pairs_hook=pairs_hook)
+    except (ValueError, RecursionError):
+        raise BadRequest("the request body is not valid JSON") from None
+    if not isinstance(parsed, dict):
+        raise BadRequest("the request body must be a JSON object")
+    if len(parsed) != len(last):
+        raise BadRequest("the request body repeats a top-level key")
+    for key in parsed:
+        name = _FOLDED_READ_KEYS.get(key.casefold())
+        if name is not None and key != name:
+            raise BadRequest(
+                f"the request body has a top-level key that differs from `{name}` only in case"
+            )
+    return parsed
+
+
 # Values under these keys are framing, at any depth; every other string is text that cost tokens.
 _FRAMING_KEYS = frozenset(
     {"id", "object", "model", "role", "finish_reason", "type", "system_fingerprint", "index"}
@@ -116,59 +153,39 @@ def _content_bytes(obj: dict[str, Any]) -> int:
 class _ReplyScan:
     """Measures a reply and finds its reported usage as its bytes pass.
 
-    An SSE reply is scanned line by line (only the incomplete last line is held, at most
-    `_LINE_LIMIT` bytes). A `data:` line that is a JSON object counts its string values outside the
-    framing keys; any other line, one that does not parse and one longer than the buffer count all
-    their raw bytes, as does the incomplete line until it ends. The last `data:` object carrying a
-    valid `usage` wins. Any other reply is a JSON body: it counts its wire bytes and is held whole
-    (bounded by `max_reply_bytes`) to be parsed at the end.
+    An SSE reply is scanned line by line (lines end in LF, CRLF or CR; only the incomplete last
+    line is held, at most `LINE_LIMIT` bytes). A `data:` line that is a JSON object counts its
+    string values outside the framing keys; any other line, one that does not parse and one
+    longer than the buffer count all their raw bytes, as does the incomplete line until it ends.
+    The last `data:` object carrying a valid `usage` wins. Any other reply is a JSON body: it
+    counts its wire bytes and is held whole (bounded by `max_reply_bytes`) to be parsed at the end.
     """
 
     def __init__(self, sse: bool) -> None:
         self._sse = sse
-        self._pending = bytearray()
-        self._skipping = False
+        self._lines = LineSplitter(LINE_LIMIT)
+        self._body = bytearray()  # a JSON body, held whole
         self._counted = 0
         self._sse_total: int | None = None
 
     def counted(self) -> int:
         """Bytes the running estimate counts so far."""
-        return self._counted + len(self._pending)
+        if not self._sse:
+            return len(self._body)
+        return self._counted + self._lines.overflow + self._lines.pending
 
     def feed(self, chunk: bytes) -> None:
         if not self._sse:
-            self._pending += chunk
+            self._body += chunk
             return
-        start = 0
-        while True:
-            end = chunk.find(b"\n", start)
-            if end < 0:
-                break
-            piece = chunk[start:end]
-            if self._skipping or len(self._pending) + len(piece) > _LINE_LIMIT:
-                self._counted += len(self._pending) + len(piece)
-            else:
-                self._pending += piece
-                self._counted += self._line(bytes(self._pending))
-            self._pending.clear()
-            self._skipping = False
-            start = end + 1
-        rest = chunk[start:]
-        if self._skipping:
-            self._counted += len(rest)
-        elif len(self._pending) + len(rest) > _LINE_LIMIT:
-            self._counted += len(self._pending) + len(rest)
-            self._pending.clear()
-            self._skipping = True
-        else:
-            self._pending += rest
+        for line in self._lines.feed(chunk):
+            self._counted += self._line(line)
 
     def _line(self, line: bytes) -> int:
         """Reads one complete line; returns the bytes it adds to the estimate."""
-        line = line.rstrip(b"\r")
-        if line.startswith(b"data:"):
+        if line.startswith(DATA):
             try:
-                obj = json.loads(line[5:])
+                obj = json.loads(line[len(DATA) :])
             except (ValueError, RecursionError):
                 obj = None
             if isinstance(obj, dict):
@@ -182,7 +199,7 @@ class _ReplyScan:
         if self._sse:
             return self._sse_total
         try:
-            return _total_tokens(json.loads(bytes(self._pending)))
+            return _total_tokens(json.loads(bytes(self._body)))
         except (ValueError, RecursionError):
             return None
 
@@ -191,8 +208,18 @@ class _Flight:
     """One accepted request: its running estimate, its slot and its single end."""
 
     def __init__(
-        self, upstream: str, model: str, body: bytes, start: datetime, trust_usage: bool
+        self,
+        upstream: str,
+        model: str,
+        body: bytes,
+        start: datetime,
+        trust_usage: bool,
+        ttl_s: float,
     ) -> None:
+        self.key = uuid.uuid4().hex
+        self.reserved = False  # a reservation for `key` is in the usage file
+        self.written = 0.0  # monotonic time of its last write there
+        self.ttl_s = ttl_s
         self.upstream = upstream
         self.trust_usage = trust_usage
         self.model = model
@@ -226,11 +253,13 @@ class Upstreams:
         self._by_name = {u.name: u for u in self._upstreams}
         self._by_model = {m: u for u in self._upstreams for m in u.models}
         self._active = {u.name: 0 for u in self._upstreams}
+        self._ttl = {c.name: c.timeout_s + _TTL_MARGIN_S for c in config.upstreams}
         self._flights: set[_Flight] = set()
         self._mono = monotonic if monotonic is not None else time.monotonic
-        # The day's total as last read, and the tokens this process had added by then: what it
-        # adds afterwards is counted at once, another process's within `_REREAD_S`.
-        self._day_read: tuple[float, int, int] | None = None  # (when, tokens, added)
+        # As last read with a reservation write: (when, the day's tokens, the reservations of
+        # other processes, the tokens this process had added by then). What this process adds
+        # afterwards is counted at once, another process's within `_REREAD_S`.
+        self._snap: tuple[float, int, int, int] | None = None
         self._added = 0
 
     @property
@@ -254,19 +283,9 @@ class Upstreams:
 
     def _read_day(self) -> DayUsage:
         try:
-            today = self._usage.today()
+            return self._usage.today()
         except OSError as exc:
             raise self._unavailable(exc) from exc
-        self._day_read = (self._mono(), today.tokens, self._added)
-        return today
-
-    def _day_tokens(self) -> int:
-        read = self._day_read
-        if read is None or self._mono() - read[0] >= _REREAD_S:
-            self._read_day()
-            read = self._day_read
-            assert read is not None
-        return read[1] + self._added - read[2]
 
     def _choose(self, parsed: Mapping[str, Any], name: str | None) -> Upstream:
         model = parsed["model"]
@@ -300,17 +319,40 @@ class Upstreams:
             if asked and feature not in up.features:
                 raise UnsupportedFeature(f"upstream {up.name!r} does not support `{feature}`")
 
-    def _check_caps(self, body: bytes) -> None:
-        limits = self._limits
-        if limits.daily_requests is None and limits.daily_tokens is None:
-            return
-        today = self._read_day()
-        if limits.daily_requests is not None and today.requests >= limits.daily_requests:
+    def _check_requests(self) -> None:
+        limit = self._limits.daily_requests
+        if limit is not None and self._read_day().requests >= limit:
             raise OverLimit("the daily request limit is reached")
-        if limits.daily_tokens is not None:
-            own = estimate_tokens(len(body))
-            if today.tokens + self._in_flight() + own >= limits.daily_tokens:
-                raise OverLimit("the daily token limit is reached")
+
+    def _reserve(self, flight: _Flight) -> None:
+        """With a token cap, reserve the body's estimate under the store's lock, or refuse."""
+        cap = self._limits.daily_tokens
+        if cap is None:
+            return
+        try:
+            granted = self._usage.reserve(
+                key=flight.key, tokens=flight.estimate, limit=cap, ttl_s=flight.ttl_s
+            )
+        except OSError as exc:
+            raise self._unavailable(exc) from exc
+        if not granted:
+            raise OverLimit("the daily token limit is reached")
+        flight.reserved = True
+        flight.written = self._mono()
+
+    def _unreserve(self, flight: _Flight) -> None:
+        """Give back the reservation of a request that never ran; never raises."""
+        if not flight.reserved:
+            return
+        flight.reserved = False
+        try:
+            self._usage.release(flight.key, add_tokens=0)
+        except OSError as exc:
+            _log.warning(
+                "could not release a token reservation in %s (%s); it expires by itself",
+                self._state_dir,
+                type(exc).__name__,
+            )
 
     def _count_request(self) -> None:
         """Count the request; with a request cap, checked and added under the store's lock."""
@@ -334,28 +376,28 @@ class Upstreams:
         The returned reply holds a concurrency slot until it ends: the caller must consume its
         `chunks` to the end or `aclose()` it (in a `finally`), or the slot is never given back.
         """
-        try:
-            parsed = json.loads(body)
-        except (ValueError, RecursionError):
-            raise BadRequest("the request body is not valid JSON") from None
-        if not isinstance(parsed, dict):
-            raise BadRequest("the request body must be a JSON object")
+        parsed = _parse_body(body)
         model = parsed.get("model")
         if not isinstance(model, str) or not model:
             raise BadRequest("the request field `model` must be a non-empty string")
         up = self._choose(parsed, upstream)
         self._check_features(up, parsed)
-        self._check_caps(body)
-        # From the busy check to taking the slot nothing awaits, so no other task interleaves.
+        self._check_requests()
+        flight = _Flight(
+            up.name, model, body, self._clock(), up.trust_reported_usage, self._ttl[up.name]
+        )
+        # From the reservation to taking the slot nothing awaits, so no other task interleaves.
+        self._reserve(flight)
         if self._active[up.name] >= up.max_concurrency:
+            self._unreserve(flight)
             raise Busy(f"upstream {up.name!r} is busy")
         self._active[up.name] += 1
-        flight = _Flight(up.name, model, body, self._clock(), up.trust_reported_usage)
         self._flights.add(flight)
         try:
             self._count_request()
         except BaseException:
             self._release(flight)
+            self._unreserve(flight)
             raise
         try:
             inner = await up.open(body, parsed)
@@ -383,7 +425,11 @@ class Upstreams:
         tokens = reported if reported is not None else flight.estimate
         self._added += tokens
         try:
-            self._usage.add(tokens=tokens)
+            if flight.reserved:
+                flight.reserved = False
+                self._usage.release(flight.key, add_tokens=tokens)
+            else:
+                self._usage.add(tokens=tokens)
         except (OSError, ValueError) as exc:
             _log.warning(
                 "could not add %d tokens to the usage file in %s (%s)",
@@ -410,9 +456,30 @@ class Upstreams:
         except OSError as exc:
             _log.warning("could not write the request log in %s (%s)", self._state_dir, exc.errno)
 
-    def _tokens_reached(self) -> bool:
+    def _tokens_reached(self, flight: _Flight) -> bool:
+        """Whether the day's tokens, other processes' reservations and this process's flights
+        reach the cap. Writes `flight`'s running estimate (and re-reads) at most every 250 ms."""
         cap = self._limits.daily_tokens
-        return cap is not None and self._day_tokens() + self._in_flight() >= cap
+        if cap is None:
+            return False
+        now = self._mono()
+        snap = self._snap
+        if snap is None or now - snap[0] >= _REREAD_S or now - flight.written >= _REREAD_S:
+            snap = self._sync(flight, now)
+        _, day, others, added = snap
+        return day + others + (self._added - added) + self._in_flight() >= cap
+
+    def _sync(self, flight: _Flight, now: float) -> tuple[float, int, int, int]:
+        try:
+            read = self._usage.update_reservation(flight.key, flight.estimate, flight.ttl_s)
+        except OSError as exc:
+            raise self._unavailable(exc) from exc
+        flight.reserved = True
+        flight.written = now
+        own = {f.key for f in self._flights}
+        others = sum(t for k, t in read.reservations.items() if k not in own)
+        self._snap = (now, read.tokens, others, self._added)
+        return self._snap
 
     async def aclose(self) -> None:
         errors: list[Exception] = []
@@ -459,8 +526,18 @@ class _Wrapped:
             except Exception as exc:
                 _log.warning("closing an upstream reply failed (%s)", type(exc).__name__)
 
+    def _reported(self) -> int | None:
+        """The reply's total tokens: the upstream's own count, else what the body reported."""
+        if self._flight.status >= 400:
+            return None
+        if self._inner.usage is not None:
+            total = self._inner.usage()
+            if type(total) is int and total >= 0:
+                return total
+        return self._scan.total()
+
     def _end(self, error: str | None) -> None:
-        reported = self._scan.total() if self._flight.status < 400 else None
+        reported = self._reported()
         self._layer._finish(self._flight, reported, error, bytes(self._log_reply))
 
     def _take(self, chunk: bytes) -> None:
@@ -471,7 +548,7 @@ class _Wrapped:
             self._log_reply += chunk[: _LOG_REPLY_LIMIT - len(self._log_reply)]
         if self._reply_bytes > self._layer._limits.max_reply_bytes:
             raise OverLimit("the reply exceeds max_reply_bytes")
-        if self._layer._tokens_reached():
+        if self._layer._tokens_reached(self._flight):
             raise OverLimit("the daily token limit is reached")
 
     async def _chunks(self) -> AsyncGenerator[bytes, None]:

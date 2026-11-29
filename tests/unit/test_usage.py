@@ -6,10 +6,12 @@ import stat
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from lite_aicli.upstreams.usage import DayUsage, UsageStore, estimate_tokens
+from lite_aicli.upstreams import usage
+from lite_aicli.upstreams.usage import DayUsage, ReservationSnapshot, UsageStore, estimate_tokens
 
 TZ = timezone(timedelta(hours=10))
 
@@ -304,3 +306,205 @@ def test_a_corrupt_file_read_under_the_shared_lock_is_still_moved_aside(tmp_path
     store = UsageStore(tmp_path, Clock(at(29)))
     assert store.today() == DayUsage("2026-11-29", 0, 0)
     assert len([p for p in tmp_path.iterdir() if p.name.startswith("usage.json.corrupt-")]) == 1
+
+
+# --- reservations (A1: the daily token cap across processes) --------------------------------------
+
+
+def _file(path: Path) -> Any:
+    return json.loads((path / "usage.json").read_text())
+
+
+def test_reserve_records_the_pid_tokens_and_expiry(tmp_path: Path) -> None:
+    clock = Clock(at(29))
+    store = UsageStore(tmp_path, clock)
+    assert store.reserve(key="k1", tokens=10, limit=None, ttl_s=60.0)
+    assert _file(tmp_path)["reservations"] == {
+        "k1": {"pid": os.getpid(), "tokens": 10, "expires": at(29).timestamp() + 60.0}
+    }
+    assert store.reserved_tokens() == 10
+    assert store.today() == DayUsage("2026-11-29", 0, 0)  # a reservation is not usage
+
+
+@pytest.mark.parametrize(("tokens", "accepted"), [(19, True), (20, False)])
+def test_reserve_refuses_when_day_plus_live_reservations_reach_the_limit(
+    tmp_path: Path, tokens: int, accepted: bool
+) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.add(tokens=50)
+    assert store.reserve(key="other", tokens=30, limit=None, ttl_s=60.0)
+    assert store.reserve(key="mine", tokens=tokens, limit=100, ttl_s=60.0) is accepted
+    assert store.reserved_tokens() == 30 + (tokens if accepted else 0)
+
+
+def test_update_reservation_refreshes_tokens_and_expiry_and_returns_the_snapshot(
+    tmp_path: Path,
+) -> None:
+    clock = Clock(at(29))
+    store = UsageStore(tmp_path, clock)
+    store.add(tokens=7)
+    store.reserve(key="a", tokens=1, limit=None, ttl_s=60.0)
+    store.reserve(key="b", tokens=2, limit=None, ttl_s=60.0)
+    clock.now = at(29) + timedelta(seconds=30)
+    snap = store.update_reservation("a", 40, 60.0)
+    assert snap == ReservationSnapshot(tokens=7, reservations={"a": 40, "b": 2})
+    entry = _file(tmp_path)["reservations"]["a"]
+    assert entry["expires"] == clock.now.timestamp() + 60.0
+    assert store.reserved_tokens() == 42
+
+
+def test_update_of_a_reservation_that_expired_records_it_again(tmp_path: Path) -> None:
+    clock = Clock(at(29))
+    store = UsageStore(tmp_path, clock)
+    store.reserve(key="a", tokens=1, limit=None, ttl_s=10.0)
+    clock.now = at(29) + timedelta(seconds=11)
+    assert store.reserved_tokens() == 0
+    assert store.update_reservation("a", 5, 10.0).reservations == {"a": 5}
+    assert store.reserved_tokens() == 5
+
+
+def test_release_removes_it_and_adds_the_final_tokens_in_one_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.add(tokens=3)
+    store.reserve(key="a", tokens=100, limit=None, ttl_s=60.0)
+    store.reserve(key="b", tokens=4, limit=None, ttl_s=60.0)
+    real_replace = os.replace
+    writes: list[str] = []
+
+    def counting(src: str, dst: str) -> None:
+        writes.append(str(dst))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", counting)
+    assert store.release("a", add_tokens=25) == DayUsage("2026-11-29", 0, 28)
+    assert writes == [str(tmp_path / "usage.json")]
+    assert store.reserved_tokens() == 4
+    assert store.release("a", add_tokens=0) == DayUsage("2026-11-29", 0, 28)  # once only
+    assert store.today().tokens == 28
+
+
+def test_release_rejects_bad_tokens(tmp_path: Path) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.reserve(key="a", tokens=1, limit=None, ttl_s=60.0)
+    with pytest.raises(ValueError):
+        store.release("a", add_tokens=-1)
+    assert store.reserved_tokens() == 1
+
+
+def test_an_expired_reservation_is_ignored_and_dropped_on_the_next_write(tmp_path: Path) -> None:
+    clock = Clock(at(29))
+    store = UsageStore(tmp_path, clock)
+    store.reserve(key="crashed", tokens=90, limit=None, ttl_s=60.0)
+    assert not store.reserve(key="x", tokens=10, limit=100, ttl_s=60.0)
+    clock.now = at(29) + timedelta(seconds=61)
+    assert store.reserved_tokens() == 0
+    assert store.reserve(key="x", tokens=10, limit=100, ttl_s=60.0)
+    assert set(_file(tmp_path)["reservations"]) == {"x"}
+
+
+def test_a_reservation_of_a_dead_process_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.reserve(key="dead", tokens=90, limit=None, ttl_s=600.0)
+    data = _file(tmp_path)
+    data["reservations"]["dead"]["pid"] = 999_999
+    (tmp_path / "usage.json").write_text(json.dumps(data))
+    monkeypatch.setattr(usage, "pid_alive", lambda pid: pid != 999_999)
+    assert store.reserved_tokens() == 0
+    assert store.reserve(key="x", tokens=10, limit=100, ttl_s=60.0)
+    assert set(_file(tmp_path)["reservations"]) == {"x"}
+
+
+@pytest.mark.parametrize(
+    ("error", "alive"), [(None, True), (ProcessLookupError, False), (PermissionError, True)]
+)
+def test_pid_alive_probes_with_signal_zero(
+    monkeypatch: pytest.MonkeyPatch, error: type[OSError] | None, alive: bool
+) -> None:
+    seen: list[tuple[int, int]] = []
+
+    def kill(pid: int, sig: int) -> None:
+        seen.append((pid, sig))
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(os, "kill", kill)
+    assert usage.pid_alive(4242) is alive
+    assert seen == [(4242, 0)]
+
+
+def test_a_file_without_reservations_reads_as_none(tmp_path: Path) -> None:
+    (tmp_path / "usage.json").write_text('{"days": {"2026-11-29": {"requests": 1, "tokens": 2}}}')
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.reserved_tokens() == 0
+    assert store.reserve(key="a", tokens=1, limit=None, ttl_s=60.0)
+    assert store.today() == DayUsage("2026-11-29", 1, 2)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "3",
+        {"pid": "1", "tokens": 1, "expires": 1e12},
+        {"pid": 1, "tokens": -1, "expires": 1e12},
+        {"pid": 1, "tokens": True, "expires": 1e12},
+        {"pid": 1, "tokens": 1, "expires": "soon"},
+        {"pid": 0, "tokens": 1, "expires": 1e12},
+        {"tokens": 1, "expires": 1e12},
+    ],
+)
+def test_a_corrupt_reservation_entry_is_dropped_not_the_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad: object
+) -> None:
+    good = {"pid": os.getpid(), "tokens": 5, "expires": at(29).timestamp() + 60}
+    data = {
+        "days": {"2026-11-29": {"requests": 1, "tokens": 2}},
+        "reservations": {"bad": bad, "good": good},
+    }
+    (tmp_path / "usage.json").write_text(json.dumps(data))
+    store = UsageStore(tmp_path, Clock(at(29)))
+    with caplog.at_level(logging.WARNING):
+        assert store.reserved_tokens() == 5
+        assert store.today() == DayUsage("2026-11-29", 1, 2)
+        store.add(tokens=1)
+    assert caplog.records == []
+    assert not [p for p in tmp_path.iterdir() if "corrupt" in p.name]
+    assert set(_file(tmp_path)["reservations"]) == {"good"}
+
+
+def test_reservations_that_are_not_a_table_read_as_none(tmp_path: Path) -> None:
+    (tmp_path / "usage.json").write_text('{"days": {}, "reservations": [1, 2]}')
+    store = UsageStore(tmp_path, Clock(at(29)))
+    assert store.reserved_tokens() == 0
+    assert not [p for p in tmp_path.iterdir() if "corrupt" in p.name]
+
+
+def test_add_keeps_the_reservations(tmp_path: Path) -> None:
+    store = UsageStore(tmp_path, Clock(at(29)))
+    store.reserve(key="a", tokens=9, limit=None, ttl_s=60.0)
+    store.add(requests=1, tokens=1)
+    store.add_if_below(requests=1, limit=5)
+    assert store.reserved_tokens() == 9
+
+
+def test_two_stores_racing_reserve_never_pass_the_limit(tmp_path: Path) -> None:
+    stores = [UsageStore(tmp_path, Clock(at(29))) for _ in range(2)]
+    granted: list[bool] = []
+    lock = threading.Lock()
+
+    def work(store: UsageStore, n: int) -> None:
+        for i in range(20):
+            ok = store.reserve(key=f"{n}-{i}", tokens=10, limit=101, ttl_s=60.0)
+            with lock:
+                granted.append(ok)
+
+    threads = [threading.Thread(target=work, args=(s, n)) for n, s in enumerate(stores)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert granted.count(True) == 10
+    assert stores[0].reserved_tokens() == 100

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator, Iterable, MutableMapping
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from tests.serve_helpers import serve_on_loopback
 BASE = f"http://127.0.0.1:{DEFAULT_PORT}"
 CHAT = "/v1/chat/completions"
 JSON_TYPE = "application/json"
+JSON_HEADERS = {"content-type": JSON_TYPE}
 
 
 def err(message: str, type_: str = "invalid_request_error") -> dict[str, Any]:
@@ -30,7 +32,11 @@ def err(message: str, type_: str = "invalid_request_error") -> dict[str, Any]:
 
 
 def client(app: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE)
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=BASE,
+        headers={"content-type": JSON_TYPE},  # every POST here is JSON unless a test says not
+    )
 
 
 def ev(**obj: Any) -> bytes:
@@ -75,8 +81,15 @@ class Raw:
 
 
 def scope(
-    headers: list[tuple[bytes, bytes]], method: str = "POST", path: str = CHAT
+    headers: list[tuple[bytes, bytes]],
+    method: str = "POST",
+    path: str = CHAT,
+    *,
+    content_type: bytes | None = JSON_TYPE.encode(),
 ) -> dict[str, Any]:
+    """A request scope; a POST gets `Content-Type: content_type` unless it is None."""
+    if method == "POST" and content_type is not None:
+        headers = [*headers, (b"content-type", content_type)]
     return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -698,7 +711,7 @@ def test_over_limit_mid_stream_is_an_incomplete_response_at_a_real_client(
     env.a.feeds.append(Feed(FIRST, FIRST, b"data: [DONE]\n\n", headers=SSE))
     got = b""
     with serve_on_loopback(lambda port: create_app(env.layer, port=port)) as port:
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}") as c:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", headers=JSON_HEADERS) as c:
             with c.stream("POST", CHAT, content=body(stream=True)) as response:
                 assert response.status_code == 200
                 with pytest.raises(httpx.RemoteProtocolError):
@@ -713,7 +726,17 @@ def test_over_limit_mid_stream_is_an_incomplete_response_at_a_real_client(
 
 
 @pytest.mark.parametrize(
-    "host", ["0.0.0.0", "::", "", "192.168.1.10", "127.0.0.2", "::ffff:127.0.0.1", "example.com"]
+    "host",
+    [
+        "0.0.0.0",
+        "::",
+        "",
+        "192.168.1.10",
+        "127.0.0.2",
+        "::ffff:127.0.0.1",
+        "example.com",
+        "localhost",  # A10 (M10): a name may resolve anywhere; only the two literals bind
+    ],
 )
 def test_run_refuses_a_non_loopback_host_before_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str
@@ -727,7 +750,7 @@ def test_run_refuses_a_non_loopback_host_before_binding(
         run(Env(tmp_path).layer, host=host)
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
 def test_run_configures_uvicorn_for_loopback_and_closes_the_layer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -792,3 +815,217 @@ async def test_a_websocket_is_closed_without_reaching_a_route(tmp_path: Path) ->
     await create_app(env.layer)(ws, raw.receive, raw.send)
     assert raw.sent == [{"type": "websocket.close", "code": 1008}]
     assert raw.reads == 0
+
+
+# --- final fix wave -------------------------------------------------------------------------------
+
+
+def _post_raw(port: int, raw: bytes, *, content_type: bytes = b"application/json") -> bytes:
+    head = (
+        f"POST {CHAT} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode()
+        + b"Content-Type: "
+        + content_type
+        + f"\r\nContent-Length: {len(raw)}\r\n\r\n".encode()
+    )
+    return head + raw
+
+
+def test_a_disconnect_while_open_is_pending_cancels_it_and_frees_the_slot(
+    tmp_path: Path,
+) -> None:
+    """A3: a non-streamed cli call runs entirely inside `open`; a client leaving must stop it."""
+    import socket
+    import threading
+
+    from tests.layer_fakes import FakeUpstream
+
+    env = Env(tmp_path)
+    entered = threading.Event()
+    cancelled = threading.Event()
+
+    async def hangs(self: FakeUpstream, raw: bytes, parsed: Any) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    env.a.open = hangs.__get__(env.a)  # type: ignore[method-assign]
+    with serve_on_loopback(lambda port: create_app(env.layer, port=port)) as port:
+        sock = socket.create_connection(("127.0.0.1", port))
+        try:
+            sock.sendall(_post_raw(port, body()))
+            assert entered.wait(5)
+        finally:
+            sock.close()
+        assert cancelled.wait(5)
+        for _ in range(500):
+            if env.layer._active["a"] == 0:
+                break
+            threading.Event().wait(0.01)
+    assert env.layer._active["a"] == 0
+    from lite_aicli.upstreams.log import read_tail
+
+    [line] = read_tail(env.state, 10)
+    assert (line.status, line.error) == (499, "cancelled")
+
+
+async def test_a_json_reply_over_the_limit_in_two_chunks_is_a_clean_429(tmp_path: Path) -> None:
+    """A6: a non-SSE reply is held whole before the response starts."""
+    env = capped(tmp_path)
+    feed = Feed(b'{"a":"' + b"x" * 600, b"y" * 600 + b'"}')
+    env.a.feeds.append(feed)
+    raw = Raw([body()])
+    await create_app(env.layer)(scope([GOOD_HOST]), raw.receive, raw.send)
+    assert raw.status() == 429
+    assert json.loads(raw.body()) == err(
+        "the reply exceeds max_reply_bytes", "liteaicli_over_limit"
+    )
+    assert (feed.closed, env.layer._active["a"]) == (1, 0)
+
+
+async def test_a_json_reply_in_several_chunks_is_sent_whole_with_its_length(
+    tmp_path: Path,
+) -> None:
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(b'{"a":', b"1}", headers={"content-type": "application/json"}))
+    raw = Raw([body()])
+    await create_app(env.layer)(scope([GOOD_HOST]), raw.receive, raw.send)
+    assert raw.status() == 200
+    bodies = [m for m in raw.sent if m["type"] == "http.response.body"]
+    assert bodies == [{"type": "http.response.body", "body": b'{"a":1}', "more_body": False}]
+    assert (b"content-length", b"7") in raw.sent[0]["headers"]
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [b"text/plain", b"application/x-www-form-urlencoded", None, b"application/jsonx", b""],
+    ids=["text", "form", "missing", "jsonx", "empty"],
+)
+async def test_a_post_that_is_not_json_is_415_before_the_body_is_read(
+    tmp_path: Path, content_type: bytes | None
+) -> None:
+    """A7."""
+    env = Env(tmp_path)
+    raw = Raw([body()])
+    await create_app(env.layer)(
+        scope([GOOD_HOST], content_type=content_type), raw.receive, raw.send
+    )
+    assert (raw.status(), raw.reads, env.calls()) == (415, 0, 0)
+    assert json.loads(raw.body()) == err("the request body must be application/json")
+
+
+async def test_two_content_types_are_415(tmp_path: Path) -> None:
+    env = Env(tmp_path)
+    raw = Raw([body()])
+    headers = [GOOD_HOST, (b"content-type", b"application/json")]
+    await create_app(env.layer)(scope(headers), raw.receive, raw.send)
+    assert (raw.status(), raw.reads, env.calls()) == (415, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "content_type", [b"application/json", b"application/json; charset=utf-8", b"Application/JSON"]
+)
+async def test_json_with_parameters_is_accepted(tmp_path: Path, content_type: bytes) -> None:
+    env = Env(tmp_path)
+    raw = Raw([body()])
+    await create_app(env.layer)(
+        scope([GOOD_HOST], content_type=content_type), raw.receive, raw.send
+    )
+    assert (raw.status(), env.calls()) == (200, 1)
+
+
+def test_a_body_that_stalls_is_408_at_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A9: the body is read under a deadline (30 s; shortened here)."""
+    import socket
+
+    assert server.BODY_TIMEOUT_S == 30.0
+    monkeypatch.setattr(server, "BODY_TIMEOUT_S", 0.3)
+    env = Env(tmp_path)
+    with serve_on_loopback(lambda port: create_app(env.layer, port=port)) as port:
+        sock = socket.create_connection(("127.0.0.1", port))
+        sock.settimeout(5)
+        try:
+            request = _post_raw(port, body())
+            sock.sendall(request[:-5])  # the body never completes
+            answer = b""
+            while b"\r\n\r\n" not in answer or not answer.endswith(b"}"):
+                part = sock.recv(65536)
+                if not part:
+                    break
+                answer += part
+        finally:
+            sock.close()
+    head, _, payload = answer.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 408 ")
+    assert json.loads(payload) == err("the request body did not arrive in time")
+    assert env.calls() == 0
+
+
+def test_run_bounds_connections_and_keep_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[uvicorn.Config] = []
+
+    async def fake_serve(self: uvicorn.Server, sockets: Any = None) -> None:
+        seen.append(self.config)
+
+    monkeypatch.setattr(uvicorn.Server, "serve", fake_serve)
+    run(Env(tmp_path).layer, local_token=TOKEN)
+    [cfg] = seen
+    assert (cfg.limit_concurrency, cfg.timeout_keep_alive) == (64, 5)
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, 70000])
+def test_run_refuses_a_port_outside_the_range_before_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, port: int
+) -> None:
+    def no_server(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a server was configured")
+
+    monkeypatch.setattr(uvicorn, "Config", no_server)
+    monkeypatch.setattr(uvicorn, "Server", no_server)
+    with pytest.raises(ValueError, match=r"1\.\.65535"):
+        run(Env(tmp_path).layer, port=port)
+
+
+async def test_the_ignored_params_header_reaches_the_client(tmp_path: Path) -> None:
+    """B1 (M1)."""
+    env = Env(tmp_path)
+    headers = {"content-type": "application/json", "x-liteaicli-ignored-params": "seed"}
+    env.a.feeds.append(Feed(b"{}", headers=headers))
+    async with client(create_app(env.layer)) as c:
+        response = await c.post(CHAT, content=body())
+    assert response.status_code == 200
+    assert response.headers["x-liteaicli-ignored-params"] == "seed"
+
+
+def test_a_cut_stream_logs_no_traceback_at_the_default_level(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """B2 (M4): the cut is a warning line of ours, not uvicorn's "Exception in ASGI application"."""
+    env = capped(tmp_path)
+    env.a.feeds.append(Feed(FIRST, FIRST, b"data: [DONE]\n\n", headers=SSE))
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    with serve_on_loopback(lambda port: create_app(env.layer, port=port), log_level="info") as port:
+        uvicorn_error.addHandler(caplog.handler)  # after uvicorn configured its loggers
+        try:
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", headers=JSON_HEADERS) as c:
+                with c.stream("POST", CHAT, content=body(stream=True)) as response:
+                    with pytest.raises(httpx.RemoteProtocolError):
+                        for _ in response.iter_raw():
+                            pass
+            for _ in range(200):  # the server thread logs after the client saw the cut
+                if env.layer._active["a"] == 0:
+                    break
+                threading.Event().wait(0.01)
+            threading.Event().wait(0.1)
+        finally:
+            uvicorn_error.removeHandler(caplog.handler)
+    from_uvicorn = [r for r in caplog.records if r.name == "uvicorn.error"]
+    assert [r for r in from_uvicorn if r.levelno >= logging.ERROR] == []
+    assert all(r.exc_info is None for r in from_uvicorn)
+    assert any("broke off" in r.getMessage() for r in caplog.records)

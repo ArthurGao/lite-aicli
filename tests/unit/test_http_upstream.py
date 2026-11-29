@@ -1,4 +1,5 @@
 import asyncio
+import json
 import socket
 from collections.abc import Iterator
 from typing import Any
@@ -104,6 +105,7 @@ async def test_authorization_only_when_configured_and_read_at_request_time(
 
 
 async def test_sse_passes_through_chunk_wise(fake: FakeOpenAI) -> None:
+    fake.pace_s = 0.05  # each chunk is read on its own
     up = make(fake.port)
     raw, parsed = body_for("sse", stream=True)
     reply = await up.open(raw, parsed)
@@ -163,6 +165,7 @@ async def test_unreachable_port_is_upstream_unreachable() -> None:
 
 
 async def test_reset_mid_stream_is_upstream_lost_after_the_first_chunks(fake: FakeOpenAI) -> None:
+    fake.pace_s = 0.1  # the first chunk arrives before the reset
     up = make(fake.port)
     raw, parsed = body_for("reset", stream=True)
     reply = await up.open(raw, parsed)
@@ -341,10 +344,13 @@ async def test_the_status_wait_is_bounded_by_timeout_s(fake: FakeOpenAI) -> None
 
 
 async def test_the_resolution_is_bounded_by_timeout_s(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
     import time
 
+    release = threading.Event()
+
     def slow(*args: Any, **kwargs: Any) -> list[Any]:
-        time.sleep(1.0)
+        release.wait(5)  # held until the test has seen the timeout
         return []
 
     monkeypatch.setattr(socket, "getaddrinfo", slow)
@@ -354,10 +360,13 @@ async def test_the_resolution_is_bounded_by_timeout_s(monkeypatch: pytest.Monkey
     up = HttpUpstream(config, transport=httpx.MockTransport(lambda r: httpx.Response(200)))
     raw, parsed = body_for("json")
     start = time.monotonic()
-    with pytest.raises(UpstreamUnreachable) as err:
-        await up.open(raw, parsed)
+    try:
+        with pytest.raises(UpstreamUnreachable) as err:
+            await up.open(raw, parsed)
+        assert time.monotonic() - start < 0.8
+    finally:
+        release.set()
     await up.aclose()
-    assert time.monotonic() - start < 0.8
     assert "TimeoutError" in err.value.message
 
 
@@ -365,6 +374,7 @@ async def test_a_stream_longer_than_timeout_s_is_read_to_the_end(fake: FakeOpenA
     config = HttpUpstreamConfig(
         name="local", base_url=f"http://127.0.0.1:{fake.port}", models=("m",), timeout_s=0.2
     )
+    fake.pace_s = 0.3  # three chunks 0.3 s apart: longer than timeout_s
     up = HttpUpstream(config)
     raw, parsed = body_for("longstream", stream=True)
     reply = await up.open(raw, parsed)
@@ -540,3 +550,44 @@ async def test_probe_models_is_bounded_by_its_timeout() -> None:
         with pytest.raises(UpstreamUnreachable, match="TimeoutError"):
             await up.probe_models(0.2)
         await up.aclose()
+
+
+@pytest.mark.parametrize("coding", ["gzip", "br, identity"])
+async def test_a_coded_reply_is_a_502_reply_and_its_body_is_dropped(
+    fake: FakeOpenAI, coding: str
+) -> None:
+    """A8: a reply with a content coding other than identity is never passed on."""
+    up = make(fake.port)
+    raw, parsed = body_for(coding)
+    reply = await up.open(raw, parsed)
+    data = b"".join(await drain(reply))
+    await up.aclose()
+    assert (reply.status, reply.headers) == (502, {"content-type": "application/json"})
+    error = json.loads(data)["error"]
+    assert error["type"] == "liteaicli_upstream_error"
+    assert "content coding" in error["message"]
+    assert b"secret" not in data
+
+
+async def test_an_identity_coded_reply_passes(fake: FakeOpenAI) -> None:
+    up = make(fake.port)
+    raw, parsed = body_for("identity")
+    reply = await up.open(raw, parsed)
+    assert reply.status == 200
+    assert b"".join(await drain(reply)) == b'{"coded": "secret"}'
+    await up.aclose()
+
+
+async def test_the_catch_all_drops_the_cause_whose_text_may_echo_headers(fake: FakeOpenAI) -> None:
+    """A10 (T3): `raise ... from None`, so a traceback never prints the original exception."""
+    up = make(fake.port)
+    up._host_header = "badéhost"
+    raw, parsed = body_for("json")
+    with pytest.raises(UpstreamUnreachable) as err:
+        await up.open(raw, parsed)
+    with pytest.raises(UpstreamUnreachable) as probe_err:
+        await up.probe_models(5)
+    await up.aclose()
+    for raised in (err.value, probe_err.value):
+        assert raised.__cause__ is None
+        assert raised.__suppress_context__

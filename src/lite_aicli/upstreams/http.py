@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import http.cookiejar
-import ipaddress
 import json
 import os
 import socket
@@ -13,19 +12,13 @@ from typing import Any
 
 import httpx
 
+from lite_aicli.drivers.wire import compact_json
 from lite_aicli.upstreams.base import UpstreamReply, reply_header_allowed
-from lite_aicli.upstreams.config import HttpUpstreamConfig, url_parts
-from lite_aicli.upstreams.errors import UpstreamLost, UpstreamUnreachable
+from lite_aicli.upstreams.config import HttpUpstreamConfig, ip_is_loopback, url_parts
+from lite_aicli.upstreams.errors import UpstreamLost, UpstreamUnreachable, error_body
 
 _PATH = "/v1/chat/completions"
 _PROBE_LIMIT = 1_048_576
-
-
-def _is_loopback(address: str) -> bool:
-    ip = ipaddress.ip_address(address.split("%", 1)[0])
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return ip.is_loopback
 
 
 def _model_ids(name: str, body: bytes) -> list[str]:
@@ -36,6 +29,17 @@ def _model_ids(name: str, body: bytes) -> list[str]:
     if ids is None or not all(isinstance(i, str) for i in ids):
         raise UpstreamUnreachable(f"upstream {name!r} answered something that is not a model list")
     return ids
+
+
+async def _one(chunk: bytes) -> AsyncIterator[bytes]:
+    yield chunk
+
+
+def _error_reply(message: str) -> UpstreamReply:
+    body = error_body(message, "liteaicli_upstream_error")
+    return UpstreamReply(
+        502, {"content-type": "application/json"}, _one(compact_json(body).encode())
+    )
 
 
 class _NoCookies(http.cookiejar.CookieJar):
@@ -92,11 +96,7 @@ class HttpUpstream:
                 f"upstream {self.name!r} unreachable (host not resolvable: {type(exc).__name__})"
             ) from exc
         addresses = [str(info[4][0]) for info in infos]
-        try:
-            all_loopback = bool(addresses) and all(_is_loopback(a) for a in addresses)
-        except ValueError:
-            all_loopback = False
-        if not all_loopback:
+        if not addresses or not all(ip_is_loopback(a) for a in addresses):
             raise UpstreamUnreachable(
                 f"upstream {self.name!r} refused: its host does not resolve to loopback only"
             )
@@ -126,8 +126,20 @@ class HttpUpstream:
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
-    async def open(self, body: bytes, parsed: Mapping[str, Any]) -> UpstreamReply:
-        headers = self._headers(parsed)
+    def _unreachable(self, exc: BaseException) -> UpstreamUnreachable:
+        # the message names the type only: the exception's text may echo header values
+        return UpstreamUnreachable(f"upstream {self.name!r} unreachable ({type(exc).__name__})")
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        content: bytes | None,
+        timeout_s: float,
+    ) -> httpx.Response:
+        """Resolve (loopback only), connect to the address and send; the response once its status
+        arrived, within `timeout_s`. Every failure is an `UpstreamUnreachable`."""
         # A literal address cannot match a certificate issued to a name: for https the original
         # host name is passed as the TLS server name (httpcore's `sni_hostname` extension, which
         # httpcore 1.0.9 uses as `server_hostname` for the handshake and the name check).
@@ -135,20 +147,30 @@ class HttpUpstream:
         if self._scheme == "https":
             extensions["sni_hostname"] = self._host
         try:
-            async with asyncio.timeout(self._config.timeout_s):
+            async with asyncio.timeout(timeout_s):
                 address = await self._resolve()
                 literal = f"[{address}]" if ":" in address else address
-                url = f"{self._scheme}://{literal}:{self._port}{self._path}"
+                url = f"{self._scheme}://{literal}:{self._port}{path}"
                 request = self._client.build_request(
-                    "POST", url, headers=headers, content=body, extensions=extensions
+                    method, url, headers=headers, content=content, extensions=extensions
                 )
-                response = await self._client.send(request, stream=True)
+                return await self._client.send(request, stream=True)
         except UpstreamUnreachable:
             raise
-        except Exception as exc:  # message names the type only: it may echo header values
-            raise UpstreamUnreachable(
-                f"upstream {self.name!r} unreachable ({type(exc).__name__})"
-            ) from exc
+        except Exception as exc:
+            raise self._unreachable(exc) from None
+
+    async def open(self, body: bytes, parsed: Mapping[str, Any]) -> UpstreamReply:
+        headers = self._headers(parsed)
+        response = await self._send("POST", self._path, headers, body, self._config.timeout_s)
+        coding = response.headers.get("content-encoding")
+        if coding is not None and coding.strip().lower() != "identity":
+            # `Accept-Encoding: identity` was asked for; a coded body would reach the caller
+            # without its `content-encoding` header, so it is never passed on.
+            await response.aclose()
+            return _error_reply(
+                f"upstream {self.name!r} answered with a content coding; only identity is accepted"
+            )
         return UpstreamReply(
             status=response.status_code,
             headers={k.lower(): v for k, v in response.headers.items() if reply_header_allowed(k)},
@@ -159,26 +181,18 @@ class HttpUpstream:
     async def probe_models(self, timeout_s: float) -> list[str]:
         """`GET {base_url}/v1/models` under the same loopback rules as `open`; the model ids.
 
-        The reply is read to at most 1 MiB. Every failure is an `UpstreamUnreachable` whose message
-        carries no upstream text.
+        The reply is read to at most 1 MiB, all within `timeout_s`. Every failure is an
+        `UpstreamUnreachable` whose message carries no upstream text.
         """
         headers = self._headers({})
         headers["Accept"] = "application/json"
-        extensions: dict[str, Any] = {}
-        if self._scheme == "https":
-            extensions["sni_hostname"] = self._host
-        base = self._path[: -len(_PATH)]
+        path = self._path[: -len(_PATH)] + "/v1/models"
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        response = await self._send("GET", path, headers, None, timeout_s)
         body = bytearray()
         try:
-            async with asyncio.timeout(timeout_s):
-                address = await self._resolve()
-                literal = f"[{address}]" if ":" in address else address
-                url = f"{self._scheme}://{literal}:{self._port}{base}/v1/models"
-                request = self._client.build_request(
-                    "GET", url, headers=headers, extensions=extensions
-                )
-                response = await self._client.send(request, stream=True)
-                try:
+            try:
+                async with asyncio.timeout_at(deadline):
                     if response.status_code != 200:
                         raise UpstreamUnreachable(
                             f"upstream {self.name!r} answered status {response.status_code}"
@@ -189,14 +203,12 @@ class HttpUpstream:
                             raise UpstreamUnreachable(
                                 f"upstream {self.name!r} answered more than 1 MiB"
                             )
-                finally:
-                    await response.aclose()
+            finally:
+                await response.aclose()
         except UpstreamUnreachable:
             raise
-        except Exception as exc:  # message names the type only: it may echo header values
-            raise UpstreamUnreachable(
-                f"upstream {self.name!r} unreachable ({type(exc).__name__})"
-            ) from exc
+        except Exception as exc:
+            raise self._unreachable(exc) from None
         return _model_ids(self.name, bytes(body))
 
     async def _chunks(self, response: httpx.Response) -> AsyncIterator[bytes]:

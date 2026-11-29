@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from claude_agent_sdk import TextBlock
 
+from lite_aicli.drivers.base import StreamUsage
 from lite_aicli.drivers.claude.driver import ClaudeDriver
 from lite_aicli.drivers.claude.runner import ClaudeRunner
 from lite_aicli.upstreams.base import Upstream, UpstreamReply, reply_header_allowed
@@ -28,7 +29,7 @@ from tests.fakes import (
 
 INIT = init_message("none")
 # Offering a tool makes a stream buffered: the run finishes before the first chunk, so a failure
-# of the run is still a reply (a plain-text stream sends its first chunk before the run starts).
+# of the run is still a reply (a plain-text stream's role chunk is held until its first content).
 TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
 CONFIG = CliUpstreamConfig(name="sub", driver="claude", models=("m",))
 
@@ -167,7 +168,9 @@ class _BreaksAfterFirst:
     async def complete(self, request: Mapping[str, Any]) -> dict[str, Any]:
         raise AssertionError
 
-    async def stream(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
+    async def stream(
+        self, request: Mapping[str, Any], *, usage: StreamUsage | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
         yield {"a": 1}
         raise RuntimeError("secret upstream text")
 
@@ -242,7 +245,7 @@ class _Scripted:
     async def complete(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return {"x": float("inf")}
 
-    def stream(self, request: Mapping[str, Any]) -> Any:
+    def stream(self, request: Mapping[str, Any], *, usage: StreamUsage | None = None) -> Any:
         if self.raises_at_call:
             raise RuntimeError("secret")
         items = self.items
@@ -361,3 +364,70 @@ def test_another_import_failure_propagates_as_itself(monkeypatch: pytest.MonkeyP
 
     assert raised.value is error
     assert not isinstance(raised.value, ConfigError)
+
+
+async def test_a_stream_reports_the_runs_total_out_of_band() -> None:
+    fq = FakeQuery([INIT, stream_text("He"), assistant(TextBlock("He")), result()])
+    reply = await open_(upstream(fq), request(stream=True))
+    assert reply.usage is not None
+    assert reply.usage() is None  # not known before the run has finished
+    chunks = await drain(reply)
+    assert reply.usage() == 15
+    assert b"usage" not in b"".join(chunks)  # the wire is unchanged: no usage chunk was asked for
+
+
+@pytest.mark.parametrize(
+    ("script", "status", "type_"),
+    [
+        ([INIT, assistant(error="rate_limit")], 429, "liteaicli_upstream_quota"),
+        ([init_message("ANTHROPIC_API_KEY"), result()], 502, "liteaicli_api_billing"),
+    ],
+    ids=["quota", "billing-lock"],
+)
+async def test_a_plain_text_stream_failing_before_its_first_token_is_a_status_reply(
+    script: list[Any], status: int, type_: str
+) -> None:
+    """A5: the role chunk is held until the first content, so the failure is still a reply."""
+    fq = FakeQuery(script)
+    reply = await open_(upstream(fq), request(stream=True))
+    assert (reply.status, reply.headers) == (status, {"content-type": "application/json"})
+    raw = b"".join(await drain(reply))
+    assert json.loads(raw)["error"]["type"] == type_
+    assert b"[DONE]" not in raw
+    assert fq.closed
+
+
+async def test_the_held_role_chunk_is_sent_first_and_on_its_own() -> None:
+    fq = FakeQuery([INIT, stream_text("He"), assistant(TextBlock("He")), result()], hang=True)
+    reply = await open_(upstream(fq), request(stream=True))
+    assert reply.status == 200
+    first = await reply.chunks.__anext__()
+    assert json.loads(first[len(b"data: ") :])["choices"][0]["delta"] == {
+        "role": "assistant",
+        "content": "",
+    }
+    second = await reply.chunks.__anext__()
+    assert json.loads(second[len(b"data: ") :])["choices"][0]["delta"] == {"content": "He"}
+    await reply.aclose()
+
+
+def test_the_runner_gets_max_concurrency_and_timeout_s_from_the_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B4 (M6)."""
+    from lite_aicli.drivers.claude import runner as runner_module
+
+    made: list[runner_module.RunnerOptions] = []
+
+    class Recording(ClaudeRunner):
+        def __init__(self, options: runner_module.RunnerOptions) -> None:
+            made.append(options)
+            super().__init__(options, query=FakeQuery([]), transport_factory=RecordingTransport)
+
+    monkeypatch.setattr(runner_module, "ClaudeRunner", Recording)
+    cfg = CliUpstreamConfig(
+        name="sub", driver="claude", models=("m",), max_concurrency=3, timeout_s=12.5
+    )
+    CliUpstream(cfg)
+    [options] = made
+    assert (options.max_concurrency, options.timeout_s) == (3, 12.5)

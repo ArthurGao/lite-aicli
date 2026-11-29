@@ -1,10 +1,13 @@
 """Local request log: one JSON object per line in `state_dir/log.jsonl` (standard library only).
 
-Request and reply text are written only when the log was opened with `log_bodies=True`.
+Request and reply text are written only when the log was opened with `log_bodies=True`. Once the
+file has passed `ROTATE_BYTES` it is renamed to `log.jsonl.1` (replacing an older one) before the
+next line, under an exclusive `flock` on the file, so two writers never rotate twice.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from dataclasses import asdict, dataclass
@@ -13,6 +16,8 @@ from pathlib import Path
 from lite_aicli.upstreams.usage import ensure_private_dir
 
 _FILE = "log.jsonl"
+ROTATE_BYTES = 10 * 1024 * 1024
+_BLOCK = 65_536  # read_tail reads backwards in blocks of this size
 
 
 @dataclass(frozen=True)
@@ -30,22 +35,48 @@ class LogEntry:
 
 
 class UsageLog:
-    def __init__(self, state_dir: Path, *, log_bodies: bool = False) -> None:
+    def __init__(
+        self, state_dir: Path, *, log_bodies: bool = False, max_bytes: int = ROTATE_BYTES
+    ) -> None:
         self._dir = state_dir
         self._log_bodies = log_bodies
+        self._max_bytes = max_bytes
 
     def write(self, entry: LogEntry) -> None:
         if not self._log_bodies:
             entry = LogEntry(**{**asdict(entry), "request": None, "reply": None})
         line = json.dumps(asdict(entry), ensure_ascii=False) + "\n"
         ensure_private_dir(self._dir)
-        fd = os.open(self._dir / _FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        path = self._dir / _FILE
+        fd = self._open_current(path)
         try:
-            os.fchmod(fd, 0o600)
             data = memoryview(line.encode("utf-8"))
             while data:
                 data = data[os.write(fd, data) :]
         finally:
+            os.close(fd)  # releases the lock
+
+    def _open_current(self, path: Path) -> int:
+        """The log file opened for appending and locked, rotated first if it passed the size."""
+        while True:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                st = os.fstat(fd)
+                try:
+                    current = os.stat(path).st_ino == st.st_ino
+                except FileNotFoundError:
+                    current = False
+                if not current:  # another writer rotated it after we opened it
+                    os.close(fd)
+                    continue
+                if st.st_size <= self._max_bytes:
+                    return fd
+                os.replace(path, path.with_name(_FILE + ".1"))
+            except BaseException:
+                os.close(fd)
+                raise
             os.close(fd)
 
 
@@ -56,13 +87,43 @@ def _entry(line: str) -> LogEntry | None:
         return None
 
 
+def _read_at(fd: int, size: int, offset: int) -> bytes:
+    return os.pread(fd, size, offset)
+
+
 def read_tail(state_dir: Path, n: int) -> list[LogEntry]:
-    """The last `n` valid entries, oldest first; lines that are not entries are skipped."""
+    """The last `n` valid entries, oldest first; lines that are not entries are skipped.
+
+    The file is read backwards in blocks, only as far as the `n` entries need.
+    """
     if n <= 0:
         return []
     try:
-        text = (state_dir / _FILE).read_text(encoding="utf-8", errors="replace")
+        fd = os.open(state_dir / _FILE, os.O_RDONLY)
     except FileNotFoundError:
         return []
-    entries = (_entry(line) for line in text.splitlines() if line.strip())
-    return [e for e in entries if e is not None][-n:]
+    found: list[LogEntry] = []
+    try:
+        end = os.fstat(fd).st_size
+        partial = b""  # the start of the earliest line read so far, completed by the next block
+        while len(found) < n and end > 0:
+            start = max(0, end - _BLOCK)
+            block = _read_at(fd, end - start, start) + partial
+            end = start
+            lines = block.split(b"\n")
+            partial = lines.pop(0) if start > 0 else b""
+            for raw in reversed(lines):
+                if len(found) >= n:
+                    break
+                _take(raw, found)
+    finally:
+        os.close(fd)
+    return found[::-1]
+
+
+def _take(raw: bytes, found: list[LogEntry]) -> None:
+    text = raw.decode("utf-8", errors="replace")
+    if text.strip():
+        e = _entry(text)
+        if e is not None:
+            found.append(e)

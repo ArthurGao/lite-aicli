@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 
@@ -19,6 +20,16 @@ class DriverError(Exception):
         return {"error": {"message": self.message, "type": self.type, "param": None, "code": None}}
 
 
+@dataclass
+class StreamUsage:
+    """Filled in by `Driver.stream` once its run has finished: the run's total tokens.
+
+    It is set whether or not the request asked for a usage chunk, before the final chunk.
+    """
+
+    total_tokens: int | None = None
+
+
 class Driver(Protocol):
     name: str  # "claude"
     features: frozenset[str]  # subset of {"tools", "structured", "stream"}
@@ -27,6 +38,8 @@ class Driver(Protocol):
 
     async def complete(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
-    def stream(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]: ...
+    def stream(
+        self, request: Mapping[str, Any], *, usage: StreamUsage | None = None
+    ) -> AsyncIterator[dict[str, Any]]: ...
 
     async def aclose(self) -> None: ...

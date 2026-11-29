@@ -924,3 +924,283 @@ async def test_deeply_nested_delta_does_not_crash_the_count(tmp_path: Path) -> N
     env.a.feeds.append(Feed(line, headers=SSE))
     await drain(await env.layer.open(raw))
     assert env.store.today().tokens == estimate_tokens(len(raw) + 3)  # json parses this depth
+
+
+# --- final fix wave A1: the token cap across processes (shared reservations) ---------------------
+
+_TTL_S = 300.0 + 60.0  # the fake config's timeout_s plus the margin
+
+
+def _pair(tmp_path: Path, cap: int) -> tuple[Env, Env]:
+    """Two layers on one state dir: two processes, as far as the usage file can tell."""
+    cfg = config(limits={"daily_tokens": cap})
+    return Env(tmp_path, cfg), Env(tmp_path, cfg)
+
+
+async def test_a_second_process_is_refused_at_arrival_by_the_firsts_reservation(
+    tmp_path: Path,
+) -> None:
+    raw = body()
+    est = estimate_tokens(len(raw))
+    one, two = _pair(tmp_path, 2 * est)
+    env_reply = await one.layer.open(raw)  # holds `est` while its reply is pending
+    with pytest.raises(OverLimit):
+        await two.layer.open(raw)
+    assert two.calls() == 0
+    assert two.store.today().requests == 1  # the refused request was not counted
+    await drain(env_reply)
+    assert one.store.reserved_tokens() == 0
+    with pytest.raises(OverLimit):  # the first one's final tokens now count instead
+        await two.layer.open(raw)
+
+
+async def test_a_stream_is_cut_when_another_processes_reservation_grows(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    est = estimate_tokens(len(raw))
+    cap = 2 * est + 200
+    one, two = _pair(tmp_path, cap)
+    feed_one = Feed(_delta("a"), end=False, headers=SSE)
+    feed_two = Feed(_delta("b"), end=False, headers=SSE)
+    one.a.feeds.append(feed_one)
+    two.a.feeds.append(feed_two)
+    reply_one = await one.layer.open(raw)
+    reply_two = await two.layer.open(raw)
+    assert await reply_one.chunks.__anext__() == _delta("a")
+    assert await reply_two.chunks.__anext__() == _delta("b")
+    two.mono.now += 0.25
+    feed_two.push(_delta("x" * 450))  # about 150 tokens more, written to two's reservation
+    assert await reply_two.chunks.__anext__() == _delta("x" * 450)
+    feed_one.push(_delta("a"))  # one has not re-read yet: still within the cap
+    assert await reply_one.chunks.__anext__() == _delta("a")
+    one.mono.now += 0.25
+    feed_one.push(_delta("y" * 150))
+    with pytest.raises(OverLimit):
+        await reply_one.chunks.__anext__()
+    assert feed_one.closed == 1
+    await reply_one.aclose()
+    await reply_two.aclose()
+
+
+async def test_a_reservation_of_a_dead_process_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lite_aicli.upstreams import usage
+
+    raw = body()
+    est = estimate_tokens(len(raw))
+    one, two = _pair(tmp_path, 2 * est)
+    held = await two.layer.open(raw)  # the "other process" holds `est` and then dies
+    with pytest.raises(OverLimit):
+        await one.layer.open(raw)
+    data = json.loads((one.state / "usage.json").read_text())
+    for entry in data["reservations"].values():
+        entry["pid"] = 999_999
+    (one.state / "usage.json").write_text(json.dumps(data))
+    monkeypatch.setattr(usage, "pid_alive", lambda pid: pid != 999_999)
+    await drain(await one.layer.open(raw))
+    assert len(one.a.calls) == 1
+    await held.aclose()
+
+
+async def test_a_crashed_processes_reservation_stops_counting_after_its_ttl(
+    tmp_path: Path,
+) -> None:
+    raw = body()
+    est = estimate_tokens(len(raw))
+    one, two = _pair(tmp_path, 2 * est)
+    await two.layer.open(raw)  # never released: the process "crashed" holding it
+    one.clock.now = at(29) + timedelta(seconds=_TTL_S - 1)
+    with pytest.raises(OverLimit):
+        await one.layer.open(raw)
+    one.clock.now = at(29) + timedelta(seconds=_TTL_S + 1)
+    await drain(await one.layer.open(raw))
+    assert len(one.a.calls) == 1
+
+
+async def test_the_reservation_ttl_is_refreshed_by_every_update(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    one, _ = _pair(tmp_path, 10_000)
+    feed = Feed(_delta("a"), end=False, headers=SSE)
+    one.a.feeds.append(feed)
+    reply = await one.layer.open(raw)
+    one.clock.now = at(29) + timedelta(seconds=100)
+    await reply.chunks.__anext__()
+    [entry] = json.loads((one.state / "usage.json").read_text())["reservations"].values()
+    assert entry["expires"] == one.clock.now.timestamp() + _TTL_S
+    await reply.aclose()
+
+
+async def test_release_adds_the_final_total_once_and_drops_the_reservation(
+    tmp_path: Path,
+) -> None:
+    env = Env(tmp_path, config(limits={"daily_tokens": 10_000}))
+    env.a.feeds.append(Feed(b'{"usage":{"total_tokens":12}}'))
+    reply = await env.layer.open(body())
+    assert env.store.reserved_tokens() == estimate_tokens(len(body()))
+    await drain(reply)
+    await reply.aclose()
+    assert env.store.today().tokens == 12
+    assert env.store.reserved_tokens() == 0
+    assert "reservations" not in json.loads((env.state / "usage.json").read_text())
+
+
+async def test_a_busy_refusal_gives_its_reservation_back(tmp_path: Path) -> None:
+    env = Env(tmp_path, config(a_concurrency=1, limits={"daily_tokens": 10_000}))
+    env.a.feeds.append(Feed(b"x", end=False))
+    first = await env.layer.open(body())
+    with pytest.raises(Busy):
+        await env.layer.open(body())
+    assert env.store.reserved_tokens() == estimate_tokens(len(body()))
+    await first.aclose()
+    assert env.store.reserved_tokens() == 0
+
+
+async def test_a_reservation_that_cannot_be_written_is_usage_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = Env(tmp_path, config(a_concurrency=1, limits={"daily_tokens": 10_000}))
+
+    def broken(self: UsageStore, **kwargs: Any) -> bool:
+        raise PermissionError(13, "denied")
+
+    real = UsageStore.reserve
+    monkeypatch.setattr(UsageStore, "reserve", broken)
+    with pytest.raises(UsageUnavailable):
+        await env.layer.open(body())
+    assert env.calls() == 0
+    assert env.store.today().requests == 0
+    monkeypatch.setattr(UsageStore, "reserve", real)
+    await drain(await env.layer.open(body()))  # the slot was never taken
+
+
+# --- final fix wave A2: a cli stream's usage comes from the driver ------------------------------
+
+
+def _cli_layer(tmp_path: Path, fq: FakeQuery) -> Upstreams:
+    cfg = parse({"upstreams": {"sub": {"kind": "cli", "driver": "claude", "models": ["m"]}}})
+
+    def build(c: UpstreamConfig) -> Upstream:
+        assert isinstance(c, CliUpstreamConfig)
+        runner = ClaudeRunner(query=fq, transport_factory=RecordingTransport)
+        return CliUpstream(c, driver=ClaudeDriver(runner))
+
+    return Upstreams(cfg, state_dir=tmp_path / "s", clock=Clock(at(29)), build=build)
+
+
+@pytest.mark.parametrize("include_usage", [False, True])
+async def test_a_cli_stream_counts_the_runs_reported_total(
+    tmp_path: Path, include_usage: bool
+) -> None:
+    from claude_agent_sdk import TextBlock
+
+    from tests.fakes import assistant, result, stream_text
+
+    fq = FakeQuery(
+        [
+            init_message("none"),
+            stream_text("z" * 3000),
+            assistant(TextBlock("z" * 3000)),
+            result(usage={"input_tokens": 20, "output_tokens": 22}),
+        ]
+    )
+    layer = _cli_layer(tmp_path, fq)
+    request: dict[str, Any] = {
+        "model": "m",
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if include_usage:
+        request["stream_options"] = {"include_usage": True}
+    wire = b"".join(await drain(await layer.open(json.dumps(request).encode())))
+    await layer.aclose()
+    assert (b'"total_tokens":42' in wire) is include_usage
+    assert UsageStore(tmp_path / "s", Clock(at(29))).today().tokens == 42
+    [line] = read_tail(tmp_path / "s", 10)
+    assert (line.tokens, line.tokens_estimated) == (42, False)
+
+
+async def test_a_reply_usage_that_is_not_an_int_falls_back_to_the_scan(tmp_path: Path) -> None:
+    from lite_aicli.upstreams.base import UpstreamReply
+
+    env = Env(tmp_path)
+    feed = Feed(b'{"usage":{"total_tokens":7}}')
+    real_open = env.a.open
+
+    async def with_usage(raw: bytes, parsed: Any) -> UpstreamReply:
+        reply = await real_open(raw, parsed)
+        reply.usage = lambda: None
+        return reply
+
+    env.a.feeds.append(feed)
+    env.a.open = with_usage  # type: ignore[method-assign,assignment]
+    await drain(await env.layer.open(body()))
+    assert env.store.today().tokens == 7
+
+
+# --- final fix wave A4: duplicate or case-variant top-level keys --------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"model":"m1","Model":"x","messages":[]}',
+        b'{"model":"x","model":"m1","messages":[]}',
+        b'{"model":"m1","Tools":[{"type":"function"}],"messages":[]}',
+        b'{"model":"m1","Stream":true,"messages":[]}',
+        '{"model":"m1","\u017ftream":true,"messages":[]}'.encode(),  # casefolds to stream
+        b'{"model":"m1","STREAM_OPTIONS":{},"messages":[]}',
+        b'{"model":"m1","Response_Format":{},"messages":[]}',
+        b'{"model":"m1","Messages":[],"messages":[]}',
+        b'{"model":"m1","messages":[],"seed":1,"seed":2}',
+    ],
+    ids=[
+        "Model",
+        "dup-model",
+        "Tools",
+        "Stream",
+        "long-s-stream",
+        "STREAM_OPTIONS",
+        "Response_Format",
+        "Messages",
+        "dup-other",
+    ],
+)
+async def test_duplicate_or_case_variant_top_level_keys_are_refused(
+    tmp_path: Path, raw: bytes
+) -> None:
+    env = Env(tmp_path)
+    with pytest.raises(BadRequest) as info:
+        await env.layer.open(raw)
+    # a fixed message naming at most the framing key: no request text is echoed
+    assert info.value.message in {"the request body repeats a top-level key"} | {
+        f"the request body has a top-level key that differs from `{name}` only in case"
+        for name in ("model", "tools", "stream", "stream_options", "response_format", "messages")
+    }
+    assert env.calls() == 0
+
+
+async def test_repeated_keys_below_the_top_level_and_other_case_variants_pass(
+    tmp_path: Path,
+) -> None:
+    raw = (
+        b'{"model":"m1","messages":[{"role":"user","content":"hi","Role":"x"}],'
+        b'"Temperature":1,"temperature":1}'
+    )
+    env = Env(tmp_path)
+    await drain(await env.layer.open(raw))
+    assert env.a.calls[0][0] == raw  # the bytes are unchanged
+
+
+# --- final fix wave C2: one line splitter; a bare-CR stream counts per line ----------------------
+
+
+async def test_a_bare_cr_stream_is_read_line_by_line(tmp_path: Path) -> None:
+    env = Env(tmp_path)
+    chunks = [
+        _delta("hello")[:-2] + b"\r\r",
+        b'data: {"choices":[],"usage":{"total_tokens":9}}\r\r',
+        b"data: [DONE]\r\r",
+    ]
+    env.a.feeds.append(Feed(*chunks, headers=SSE))
+    assert await drain(await env.layer.open(body(stream=True))) == chunks
+    assert env.store.today().tokens == 9

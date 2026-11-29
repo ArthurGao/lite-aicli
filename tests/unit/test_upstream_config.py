@@ -426,3 +426,39 @@ def test_empty_token_file_is_refused() -> None:
     data = good()
     data["token_file"] = ""
     bad(data, "token_file")
+
+
+# --- final fix wave B6 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "problem"),
+    [
+        ("http://127.0.0.1:1/?key=1", "must not carry a query or a fragment"),
+        ("http://127.0.0.1:1?", "must not carry a query or a fragment"),
+        ("http://127.0.0.1:1/#top", "must not carry a query or a fragment"),
+        ("http://127.0.0.1:1/v1", "base_url is the server root; /v1 is added"),
+        ("http://127.0.0.1:1/v1/", "base_url is the server root; /v1 is added"),
+        ("http://127.0.0.1:1/proxy/V1", "base_url is the server root; /v1 is added"),
+    ],
+)
+def test_base_url_refuses_a_query_a_fragment_or_a_v1_path(url: str, problem: str) -> None:
+    with pytest.raises(ConfigError) as info:
+        parse(with_upstream("o", kind="http", base_url=url, models=["a"]))
+    assert info.value.key == "upstreams.o.base_url"
+    assert problem in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1/",
+        "http://127.0.0.1:1/proxy",
+        "http://127.0.0.1:1/v1x",
+    ],
+)
+def test_base_url_with_a_root_or_a_prefix_path_is_fine(url: str) -> None:
+    ups = parse(with_upstream("o", kind="http", base_url=url, models=["a"])).upstreams
+    [up] = [u for u in ups if u.name == "o"]
+    assert isinstance(up, HttpUpstreamConfig) and up.base_url == url

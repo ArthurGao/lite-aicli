@@ -11,7 +11,7 @@ import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
-from lite_aicli.drivers.base import DriverError
+from lite_aicli.drivers.base import DriverError, StreamUsage
 from lite_aicli.drivers.claude.prompt import only_closing_tags, to_sdk_prompt, written_calls
 from lite_aicli.drivers.claude.runner import ClaudeRunner, RunResult, TextDelta, host_tool_name
 from lite_aicli.drivers.wire import (
@@ -147,11 +147,15 @@ class ClaudeDriver:
             return text, calls, "stop"
         return text, calls, FINISH_REASONS.get(run.stop_reason or "", "stop")
 
-    async def stream(self, request: Mapping[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
+    async def stream(
+        self, request: Mapping[str, Any], *, usage: StreamUsage | None = None
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """Chunks of one reply: incremental for plain text, buffered with tools or a schema.
 
         A DriverError from the run propagates after any chunks already sent; no final chunk
-        follows a failed run. The runner's generator is closed on every exit.
+        follows a failed run. The runner's generator is closed on every exit. `usage`, when
+        given, receives the run's total tokens once the run has finished (the wire output is
+        the same with or without it).
         """
         parsed = parse_request(request)  # first statement: a bad request yields nothing
         reply_id = f"chatcmpl-{self._new_id()}"
@@ -183,6 +187,9 @@ class ClaudeDriver:
                 else:
                     final = item
         assert final is not None  # events() ends with a RunResult or raises
+        run_usage = openai_usage(final.usage)
+        if usage is not None:
+            usage.total_tokens = run_usage["total_tokens"]
         text, calls, finish = self._reply(parsed, final)
         if not incremental:
             yield role
@@ -192,9 +199,7 @@ class ClaudeDriver:
             yield make_chunk({"tool_calls": tool_calls_wire(calls, indexed=True)})
         yield make_chunk({}, finish)
         if parsed.include_usage:
-            yield usage_chunk(
-                id=reply_id, created=created, model=parsed.model, usage=openai_usage(final.usage)
-            )
+            yield usage_chunk(id=reply_id, created=created, model=parsed.model, usage=run_usage)
 
     async def aclose(self) -> None:
         """Nothing to release in L0: each run owns and cleans up its own child process."""

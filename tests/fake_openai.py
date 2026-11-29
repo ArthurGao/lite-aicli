@@ -13,9 +13,14 @@ import uvicorn
 
 
 class FakeOpenAI:
-    """Behaviour is chosen by the `model` field of the JSON body (nothing else is forwarded)."""
+    """Behaviour is chosen by the `model` field of the JSON body (nothing else is forwarded).
+
+    The streaming modes pause `pace_s` seconds between chunks; it is 0 unless a test needs
+    pacing (separate reads, a reset after the first chunk, a stream longer than a timeout).
+    """
 
     def __init__(self) -> None:
+        self.pace_s = 0.0
         self.requests: list[dict[str, Any]] = []
         self.disconnected = threading.Event()
         self.first_chunk_sent = threading.Event()
@@ -67,7 +72,7 @@ class FakeOpenAI:
             await start(200, [sse_type])
             for data in (b'data: {"n": 1}\n\n', b'data: {"n": 2}\n\n', b"data: [DONE]\n\n"):
                 await chunk(data)
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(self.pace_s)
             await chunk(b"", False)
         elif mode == "slow":
             await start(200, [sse_type])
@@ -79,7 +84,7 @@ class FakeOpenAI:
         elif mode == "reset":
             await start(200, [sse_type])
             await chunk(b'data: {"n": 1}\n\n')
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(self.pace_s)
             raise RuntimeError("fake upstream reset")
         elif mode == "redirect":
             await start(
@@ -96,8 +101,11 @@ class FakeOpenAI:
             await start(200, [sse_type])
             for _ in range(3):
                 await chunk(b"data: x\n\n")
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(self.pace_s)
             await chunk(b"", False)
+        elif mode in ("gzip", "identity", "br, identity"):
+            await start(200, [json_type, (b"content-encoding", mode.encode())])
+            await chunk(b'{"coded": "secret"}', False)
         elif mode == "binary":
             await start(200, [(b"content-type", b"application/octet-stream")])
             await chunk(b"\xff\xfe\x00\x80", False)

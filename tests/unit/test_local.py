@@ -495,7 +495,8 @@ async def test_over_limit_surfaces_from_the_stream(tmp_path: Path) -> None:
     with pytest.raises(OverLimit):
         async for e in Local(env.layer).chat_completions_stream(REQ):
             seen.append(e)
-    assert 0 < len(seen) < 8
+    assert len(ev(t="x" * 400)) == 417  # two events fit in 1024 bytes, the third crosses
+    assert seen == [{"t": "x" * 400}] * 2
     assert feed.closed == 1
     assert env.layer._active["a"] == 0
 
@@ -523,3 +524,59 @@ async def test_a_deeply_nested_data_line_is_upstream_lost(tmp_path: Path) -> Non
     env.a.feeds.append(Feed(b"data: " + DEEP + b"\n\n", headers=SSE))
     with pytest.raises(UpstreamLost):
         await collect(Local(env.layer))
+
+
+# --- final fix wave -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("request_", [[{"model": "m1"}], "model", None, 3])
+async def test_a_request_that_is_not_a_mapping_is_bad_request(
+    tmp_path: Path, request_: Any
+) -> None:
+    """A10 (M7)."""
+    env = Env(tmp_path)
+    local = Local(env.layer)
+    with pytest.raises(BadRequest, match="mapping"):
+        await local.chat_completions(request_)
+    with pytest.raises(BadRequest, match="mapping"):
+        await local.chat_completions_stream(request_).__anext__()
+    assert env.calls() == 0
+
+
+@pytest.mark.parametrize("status", [199, 302, 304, 399])
+async def test_any_status_outside_2xx_is_upstream_error(tmp_path: Path, status: int) -> None:
+    """A10 (T6): a redirect or an informational status is not a reply either."""
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(b'{"moved":true}', status=status))
+    env.a.feeds.append(Feed(b'{"moved":true}', status=status, headers=SSE))
+    local = Local(env.layer)
+    with pytest.raises(UpstreamError) as info:
+        await local.chat_completions(REQ)
+    assert (info.value.status, info.value.upstream_body) == (status, {"moved": True})
+    with pytest.raises(UpstreamError) as info:
+        await local.chat_completions_stream(REQ).__anext__()
+    assert info.value.status == status
+
+
+def ignored_by(local: Local) -> tuple[str, ...]:
+    return local.last_ignored  # read through a call: mypy would narrow the attribute
+
+
+async def test_last_ignored_names_the_params_of_the_last_call(tmp_path: Path) -> None:
+    """B1 (M1)."""
+    env = Env(tmp_path)
+    ignored = {"content-type": "application/json", "x-liteaicli-ignored-params": "seed,top_k"}
+    env.a.feeds.append(Feed(b"{}", headers=ignored))
+    env.a.feeds.append(Feed(b"{}"))
+    env.a.feeds.append(Feed(ev(n=1), b"data: [DONE]\n\n", headers={**SSE, **ignored}))
+    local = Local(env.layer)
+    assert ignored_by(local) == ()
+    await local.chat_completions(REQ)
+    assert ignored_by(local) == ("seed", "top_k")
+    await local.chat_completions(REQ)
+    assert ignored_by(local) == ()
+    assert await collect(local) == [{"n": 1}]
+    assert ignored_by(local) == ("seed", "top_k")
+    with pytest.raises(BadRequest):
+        await local.chat_completions({"model": "m1", "stream": True})
+    assert ignored_by(local) == ()  # reset by every call, even one refused before a reply

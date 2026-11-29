@@ -104,3 +104,69 @@ def test_read_tail_survives_a_deeply_nested_line(tmp_path: Path) -> None:
         f.write("[" * 200000 + "\n")
     log.write(entry(status=202))
     assert [e.status for e in read_tail(tmp_path, 5)] == [201, 202]
+
+
+# --- final fix wave B3: rotation and a tail read from the end ------------------------------------
+
+
+def test_the_log_rotates_to_dot_one_once_it_passes_its_size(tmp_path: Path) -> None:
+    from lite_aicli.upstreams import log as log_module
+
+    assert log_module.ROTATE_BYTES == 10 * 1024 * 1024
+    log = UsageLog(tmp_path, max_bytes=400)
+    line_size = len(json.dumps(entry().__dict__, ensure_ascii=False)) + 1
+    per_file = 400 // line_size + 1  # written until the file passes 400 bytes
+    for i in range(per_file):
+        log.write(entry(status=200 + i))
+    assert not (tmp_path / "log.jsonl.1").exists()
+    log.write(entry(status=300))  # the file has passed the size: it moves aside first
+    old = (tmp_path / "log.jsonl.1").read_text().splitlines()
+    assert [json.loads(line)["status"] for line in old] == [200 + i for i in range(per_file)]
+    assert [e.status for e in read_tail(tmp_path, 10)] == [300]
+    assert stat.S_IMODE((tmp_path / "log.jsonl").stat().st_mode) == 0o600
+    for i in range(per_file):
+        log.write(entry(status=400 + i))
+    rotated_again = (tmp_path / "log.jsonl.1").read_text()  # the older .1 is replaced
+    assert '"status": 300' in rotated_again and '"status": 200' not in rotated_again
+
+
+def test_two_logs_on_one_dir_rotate_once(tmp_path: Path) -> None:
+    size = len(json.dumps(entry().__dict__, ensure_ascii=False)) * 3 // 2  # one and a half lines
+    first, second = UsageLog(tmp_path, max_bytes=size), UsageLog(tmp_path, max_bytes=size)
+    first.write(entry(status=201))
+    first.write(entry(status=202))  # passes the size after this one
+    second.write(entry(status=203))  # rotates
+    first.write(entry(status=204))  # the new file is small: no second rotation
+    assert [e.status for e in read_tail(tmp_path, 10)] == [203, 204]
+    old = (tmp_path / "log.jsonl.1").read_text()
+    assert '"status": 201' in old and '"status": 202' in old
+
+
+def test_read_tail_reads_from_the_end_not_the_whole_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lite_aicli.upstreams import log as log_module
+
+    log = UsageLog(tmp_path)
+    for i in range(50):
+        log.write(entry(status=200 + i, model="模型" * (i % 3)))  # multi-byte text across blocks
+    with (tmp_path / "log.jsonl").open("a") as f:
+        f.write("not an entry\n")
+    monkeypatch.setattr(log_module, "_BLOCK", 37)
+    seen: list[int] = []
+    real_read = log_module._read_at
+
+    def counting(fd: int, size: int, offset: int) -> bytes:
+        seen.append(size)
+        return real_read(fd, size, offset)
+
+    monkeypatch.setattr(log_module, "_read_at", counting)
+    monkeypatch.setattr(
+        Path, "read_text", lambda *a, **k: (_ for _ in ()).throw(AssertionError("whole file"))
+    )
+    tail = read_tail(tmp_path, 3)
+    assert [e.status for e in tail] == [247, 248, 249]
+    assert [e.model for e in tail] == ["模型" * (i % 3) for i in (47, 48, 49)]
+    assert sum(seen) < (tmp_path / "log.jsonl").stat().st_size // 4
+    monkeypatch.setattr(log_module, "_read_at", real_read)
+    assert [e.status for e in read_tail(tmp_path, 100)] == list(range(200, 250))
