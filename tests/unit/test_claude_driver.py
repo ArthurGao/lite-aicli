@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ from claude_agent_sdk import TextBlock
 
 from lite_aicli.drivers.base import Driver, DriverError
 from lite_aicli.drivers.claude.driver import FINISH_REASONS, ClaudeDriver, openai_usage
-from lite_aicli.drivers.claude.runner import ClaudeRunner
+from lite_aicli.drivers.claude.runner import ClaudeRunner, RunnerOptions
 from tests.fakes import (
     FakeQuery,
     RecordingTransport,
@@ -617,3 +618,66 @@ async def test_markup_beside_a_real_sdk_call_is_not_read_again() -> None:
     assert [(c["id"], c["function"]["arguments"]) for c in message_of(body)["tool_calls"]] == [
         ("t1", '{"city":"A"}')
     ]
+
+
+# --- usage values that are not counts ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad", ["n/a", None, {"n": 1}, True, False, [3], "7", 1.5, float("nan"), float("inf"), -4]
+)
+def test_openai_usage_counts_a_value_that_is_not_a_count_as_zero(bad: Any) -> None:
+    raw = {"input_tokens": bad, "cache_read_input_tokens": 2, "output_tokens": bad}
+
+    assert openai_usage(raw) == {"prompt_tokens": 2, "completion_tokens": 0, "total_tokens": 2}
+
+
+def test_openai_usage_accepts_a_float_with_an_integral_value() -> None:
+    assert openai_usage({"input_tokens": 3.0, "output_tokens": 2}) == {
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "total_tokens": 5,
+    }
+
+
+async def test_a_finished_reply_with_odd_usage_is_still_delivered() -> None:
+    usage = {"input_tokens": "n/a", "output_tokens": {"x": 1}, "cache_read_input_tokens": True}
+    fq = FakeQuery([INIT, assistant(TextBlock("ok")), result(usage=usage)])
+
+    body = await make(fq).complete(request())
+
+    assert message_of(body)["content"] == "ok"
+    assert body["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+# --- failed streams ------------------------------------------------------------------------------
+
+
+async def test_a_failed_buffered_stream_yields_zero_chunks() -> None:
+    fq = FakeQuery([INIT, assistant(TextBlock("x"), error="rate_limit")])
+    seen: list[dict[str, Any]] = []
+
+    with pytest.raises(DriverError) as raised:
+        async for c in make(fq).stream(request(tools=[WEATHER_TOOL], stream=True)):
+            seen.append(c)
+
+    assert (raised.value.status, seen) == (429, [])
+    assert fq.closed
+
+
+async def test_a_timeout_mid_stream_is_a_504_after_the_chunks_with_no_final_chunk() -> None:
+    fq = FakeQuery([INIT, stream_text("He")], hang=True)
+    runner = ClaudeRunner(
+        RunnerOptions(timeout_s=0.05), query=fq, transport_factory=RecordingTransport
+    )
+    seen: list[dict[str, Any]] = []
+
+    with pytest.raises(DriverError) as raised:
+        async for c in ClaudeDriver(runner, new_id=lambda: "abc").stream(request(stream=True)):
+            seen.append(c)
+
+    assert (raised.value.status, raised.value.type) == (504, "liteaicli_timeout")
+    assert deltas(seen) == [{"role": "assistant", "content": ""}, {"content": "He"}]
+    assert all(c["choices"][0]["finish_reason"] is None for c in seen)
+    assert fq.closed
+    assert not os.path.exists(str(fq.options.cwd))

@@ -34,7 +34,9 @@ def to_sdk_prompt(request: ChatRequest) -> SdkPrompt:
     turns = request.turns
     if len(turns) == 1:  # one user turn: the text as is, no transcript
         return SdkPrompt(request.system, turns[0].text)
-    with_tools = any(t.role == "tool" or t.tool_calls for t in turns)
+    # The tool instruction only when tools are offered: with tool_choice "none" the history stays
+    # but the model must not be told to call a tool.
+    with_tools = bool(request.tools) and any(t.role == "tool" or t.tool_calls for t in turns)
     parts = ["<conversation>\n"]
     for turn in turns:
         parts.append(f'<turn role="{turn.role}"{_attributes(turn)}>')

@@ -106,6 +106,15 @@ def test_ignored_params_are_sorted_and_include_a_forced_tool_choice() -> None:
     assert ignored_params({"tool_choice": "auto"}) == ()
 
 
+def test_ignored_params_names_the_reasoning_and_service_settings() -> None:
+    assert ignored_params({"reasoning_effort": "high", "max_tokens": 5}) == (
+        "max_tokens",
+        "reasoning_effort",
+    )
+    assert {"reasoning_effort", "verbosity", "prediction", "web_search_options",
+            "service_tier"} <= IGNORABLE  # fmt: skip
+
+
 def test_ignored_params_names_a_forced_function_and_every_ignorable() -> None:
     forced = {"type": "function", "function": {"name": "f"}}
     assert ignored_params({"tool_choice": forced}) == ("tool_choice",)

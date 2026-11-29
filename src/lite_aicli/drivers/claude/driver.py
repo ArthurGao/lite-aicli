@@ -41,15 +41,28 @@ FINISH_REASONS = {
 def openai_usage(raw: Mapping[str, Any]) -> dict[str, int]:
     """Messages-API usage -> OpenAI usage; the prompt side counts cache writes and reads."""
     prompt = sum(
-        int(raw.get(key) or 0)
+        _count(raw.get(key))
         for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     )
-    completion_tokens = int(raw.get("output_tokens") or 0)
+    completion_tokens = _count(raw.get("output_tokens"))
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt + completion_tokens,
     }
+
+
+def _count(value: Any) -> int:
+    """A token count, or 0 for anything that is not one: a finished reply must not fail on it.
+
+    A float with an integral value (JSON may carry 12.0) counts; a bool, a string, a negative
+    number, NaN or infinity does not.
+    """
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
 
 
 # What may follow a written call's JSON object, before the next call or the end of the reply:

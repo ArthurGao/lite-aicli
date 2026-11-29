@@ -226,6 +226,19 @@ def test_two_calls_each_end_where_their_json_ends() -> None:
     ]
 
 
+def test_tool_history_without_offered_tools_ends_with_the_reply_instruction() -> None:
+    # tool_choice "none": the history stays, but no tool is offered, so the model must not be
+    # told to call one.
+    p = to_sdk_prompt(req(turns=_tool_history(), tools=()))
+    assert p.prompt.endswith("</conversation>\n" + REPLY_INSTRUCTION)
+
+
+def test_offered_tools_without_tool_history_end_with_the_reply_instruction() -> None:
+    turns = (Turn("user", "q1"), Turn("assistant", "a1"), Turn("user", "q2"))
+    p = to_sdk_prompt(req(turns=turns, tools=(WEATHER,)))
+    assert p.prompt.endswith("</conversation>\n" + REPLY_INSTRUCTION)
+
+
 def test_an_empty_object_ends_past_its_brace() -> None:
     (call,) = written_calls('<tool_call name="f">{}</tool_call>')
     assert (call.args, call.end) == ({}, len('<tool_call name="f">{}'))

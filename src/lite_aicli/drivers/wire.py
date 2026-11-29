@@ -28,6 +28,11 @@ IGNORABLE: frozenset[str] = frozenset(
         "frequency_penalty",
         "logit_bias",
         "parallel_tool_calls",
+        "reasoning_effort",
+        "verbosity",
+        "prediction",
+        "web_search_options",
+        "service_tier",
     }
 )
 
