@@ -35,7 +35,6 @@ import anyio
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
-    ClaudeSDKError,
     HookMatcher,
     Message,
     RateLimitEvent,
@@ -94,6 +93,7 @@ TOOL_PREFIX = f"mcp__{CLIENT_SERVER}__"  # how the model sees a host tool's name
 STRUCTURED_OUTPUT_TOOL = "StructuredOutput"  # the CLI's own tool for output_format
 STRUCTURED_RETRIES = 2  # extra turns for a structured answer off its schema
 _LABEL = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # a CLI subtype / reason, never free text
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")  # an exception type's name
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")  # what a tool name looks like
 
 
@@ -230,20 +230,25 @@ class ClaudeRunner:
                     await anyio.to_thread.run_sync(shutil.rmtree, cwd, True)
 
     async def _next(self, stream: AsyncGenerator[Message, None], deadline: float) -> Message | None:
-        try:
-            with anyio.fail_after(max(0.0, deadline - anyio.current_time())):
-                return await anext(stream, None)
-        except TimeoutError:
-            raise DriverError(
-                504,
-                "liteaicli_timeout",
-                f"claude-agent-sdk call exceeded timeout_s={self._options.timeout_s}",
-            ) from None
-        except ClaudeSDKError as exc:
-            if isinstance(exc, ResultError) and exc.api_error_status == 429:
-                raise _quota("HTTP 429") from None
-            # from None: the SDK's own text can quote the prompt or the CLI's output.
-            raise _upstream(f"claude-agent-sdk failed: {_why(exc)}") from None
+        # move_on_after, not fail_after: only this scope's own cancellation is the driver's
+        # deadline; a TimeoutError raised inside the SDK is an SDK failure like any other.
+        with anyio.move_on_after(max(0.0, deadline - anyio.current_time())) as scope:
+            try:
+                message = await anext(stream, None)
+            except DriverError:
+                raise
+            except Exception as exc:  # never BaseException: cancellation must pass through
+                if not scope.cancel_called:
+                    # from None: the SDK's own text can quote the prompt or the CLI's output.
+                    raise _sdk_failure(exc) from None
+            else:
+                if not scope.cancel_called:
+                    return message
+        raise DriverError(
+            504,
+            "liteaicli_timeout",
+            f"claude-agent-sdk call exceeded timeout_s={self._options.timeout_s}",
+        )
 
 
 def _sdk_options(
@@ -434,13 +439,21 @@ def _upstream(message: str) -> DriverError:
     return DriverError(502, "liteaicli_upstream_error", message)
 
 
-def _why(exc: ClaudeSDKError) -> str:
-    """The SDK error's type, and for a failed CLI result (`ResultError`, claude-agent-sdk 0.2.174)
-    its subtype, terminal reason and API status — never its result text or errors, which can
-    quote the prompt."""
-    if not isinstance(exc, ResultError):
-        return type(exc).__name__
-    return f"ResultError ({_describe(exc.subtype, exc.terminal_reason, exc.api_error_status)})"
+def _sdk_failure(exc: Exception) -> DriverError:
+    if isinstance(exc, ResultError) and exc.api_error_status == 429:
+        return _quota("HTTP 429")
+    return _upstream(f"claude-agent-sdk failed: {_why(exc)}")
+
+
+def _why(exc: Exception) -> str:
+    """The exception's type, and for a failed CLI result (`ResultError`, claude-agent-sdk 0.2.174)
+    its subtype, terminal reason and API status — never its text, result or errors, which can
+    quote the prompt or the CLI's output (the SDK also raises bare `Exception`s carrying CLI
+    text, e.g. in _internal/query.py)."""
+    if isinstance(exc, ResultError):
+        return f"ResultError ({_describe(exc.subtype, exc.terminal_reason, exc.api_error_status)})"
+    name = type(exc).__name__
+    return name if _IDENTIFIER.fullmatch(name) else "Exception"
 
 
 def _describe(subtype: str | None, reason: str | None, status: int | None) -> str:

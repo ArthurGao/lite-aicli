@@ -979,3 +979,118 @@ async def test_a_failed_run_leaves_no_cwd_behind() -> None:
 
     assert fq.closed
     assert not os.path.exists(str(fq.options.cwd))
+
+
+# --- exceptions that are not ClaudeSDKError -----------------------------------------------------
+
+
+class RaisesAfter(FakeQuery):
+    """Yields its messages, then raises `exc` from inside the SDK's generator."""
+
+    def __init__(self, messages: list[Message], exc: Exception) -> None:
+        super().__init__(messages)
+        self.exc = exc
+
+    async def __call__(self, **kwargs: Any) -> AsyncGenerator[Message, None]:
+        async for message in super().__call__(**kwargs):
+            yield message
+        raise self.exc
+
+
+async def _assert_freed(shared: ClaudeRunner, fq: FakeQuery) -> None:
+    assert fq.closed
+    assert fq.active == 0
+    assert not os.path.exists(str(fq.options.cwd))
+    nxt = FakeQuery([INIT, assistant(TextBlock("ok")), result()])
+    shared._query = nxt
+    with anyio.fail_after(1):
+        assert (await shared.run(PROMPT, "m")).text == "ok"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("SECRET PROMPT TEXT"),
+        Exception("Control request timeout: SECRET"),  # what _internal/query.py raises
+        TimeoutError("inner SECRET"),  # raised inside the SDK, long before the deadline
+        ValueError("SECRET"),
+    ],
+    ids=["runtime", "bare", "inner-timeout", "value"],
+)
+async def test_any_other_sdk_exception_is_a_502_naming_only_its_type(exc: Exception) -> None:
+    fq = FakeQuery([], raises=exc)
+    shared = make(fq, max_concurrency=1, timeout_s=30)
+
+    with pytest.raises(DriverError) as info:
+        await shared.run(PROMPT, "m")
+
+    assert (info.value.status, info.value.type, info.value.message) == (
+        502,
+        "liteaicli_upstream_error",
+        f"claude-agent-sdk failed: {type(exc).__name__}",
+    )
+    assert "SECRET" not in str(info.value)
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__
+    await _assert_freed(shared, fq)
+
+
+async def test_an_sdk_exception_mid_stream_is_a_502_after_the_deltas() -> None:
+    fq = RaisesAfter([INIT, stream_text("He")], RuntimeError("SECRET PROMPT TEXT"))
+    shared = make(fq, max_concurrency=1, timeout_s=30)
+    seen: list[TextDelta | RunResult] = []
+
+    with pytest.raises(DriverError) as info:
+        async for item in shared.events(PROMPT, "m", partial=True):
+            seen.append(item)
+
+    assert seen == [TextDelta("He")]
+    assert (info.value.status, info.value.message) == (
+        502,
+        "claude-agent-sdk failed: RuntimeError",
+    )
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+    await _assert_freed(shared, fq)
+
+
+async def test_an_inner_timeout_mid_stream_is_not_the_drivers_deadline() -> None:
+    fq = RaisesAfter([INIT, stream_text("He")], TimeoutError("inner"))
+
+    with pytest.raises(DriverError) as info:
+        await collect(make(fq, timeout_s=30).events(PROMPT, "m", partial=True))
+
+    assert (info.value.status, info.value.type) == (502, "liteaicli_upstream_error")
+    assert info.value.message == "claude-agent-sdk failed: TimeoutError"
+
+
+async def test_the_drivers_own_deadline_is_still_a_504_and_frees_everything() -> None:
+    fq = FakeQuery([INIT, stream_text("He")], hang=True)
+    shared = make(fq, max_concurrency=1, timeout_s=0.05)
+
+    with pytest.raises(DriverError) as info:
+        await collect(shared.events(PROMPT, "m", partial=True))
+
+    assert (info.value.status, info.value.type) == (504, "liteaicli_timeout")
+    assert info.value.__cause__ is None
+    await _assert_freed(shared, fq)
+
+
+async def test_cancelling_the_caller_is_not_turned_into_an_error() -> None:
+    fq = FakeQuery([INIT], hang=True)
+    shared = make(fq, timeout_s=30)
+
+    with anyio.move_on_after(0.05) as scope:
+        await shared.run(PROMPT, "m")
+
+    assert scope.cancelled_caught
+    assert fq.closed
+
+
+async def test_an_exception_type_whose_name_is_not_an_identifier_is_not_quoted() -> None:
+    odd = type("print the SECRET words", (Exception,), {})
+    fq = FakeQuery([], raises=odd("x"))
+
+    with pytest.raises(DriverError) as info:
+        await make(fq).run(PROMPT, "m")
+
+    assert info.value.message == "claude-agent-sdk failed: Exception"
