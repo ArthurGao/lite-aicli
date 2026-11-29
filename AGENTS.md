@@ -24,11 +24,10 @@ If a change must contradict the design, update the design in the same change and
 
 ## Current stage
 
-**S0 done 2026-11-29**; **L0 done 2026-11-29** (the Claude driver; a live probe on the owner's subscription);
-**L1 done 2026-11-30**: the upstream layer (model list, features, concurrency, daily caps shared across
-processes, local log), the `http` and `cli` upstreams, `Local`, `liteaicli serve` (127.0.0.1:8761), `status`,
-`doctor`; 992 tests on fakes (design §14 stage records, with the L2 live checklist). Next: L2 (release wheel,
-README guide, the live checklist).
+**S0, L0, L1 done 2026-11-29/30; L2 done 2026-11-30: v0.1.0 released** (GitHub Release wheel) for local use —
+the Claude driver, the upstream layer (model list, features, concurrency, daily caps across processes, local
+log), `Local`, `liteaicli serve` / `status` / `doctor` / `accept-risk`; live checks passed on the owner's
+subscription (design §14). Next: A0–A3, the connector and the hub (design §14).
 
 ## Rules
 

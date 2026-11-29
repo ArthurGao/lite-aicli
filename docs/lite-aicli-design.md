@@ -1,11 +1,10 @@
 # lite-aicli design document
 
-**Status: L1 done (2026-11-30): the upstream layer (configuration, model list, features, concurrency, daily
-caps shared across processes, local log), the `http` and `cli` upstreams, and the local entrance (`Local` and
-`liteaicli serve` on 127.0.0.1:8761), plus `liteaicli status` and `doctor`; 992 tests on fakes. L0 done
-2026-11-29 (the Claude driver), and a seven-call live probe on the owner's subscription. Next: L2 (release
-wheel, README guide, the live checklist in §14). Repository github.com/ArthurGao/lite-aicli (public, §0). The
-first host is a personal learning web app that brings its own LLM layer (host A below, §12).**
+**Status: L2 done (2026-11-30): v0.1.0 released for local use (GitHub Release wheel) — the Claude driver, the
+upstream layer, `Local`, `liteaicli serve` / `status` / `doctor` / `accept-risk`; 1015 tests on fakes, the
+smoke script on the installed wheel, and the live checks on the owner's subscription (§14 L2 record). Next:
+A0–A3, the connector and the hub. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
+personal learning web app that brings its own LLM layer (host A below, §12).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
 ## 0. Decision log
@@ -1037,6 +1036,27 @@ were handled.)
   with and without `include_usage`; the `openai` SDK's automatic retries on 429 add nothing to `usage.json`; a
   real browser page (fetch, form post, `<img>`) against `serve`; `serve` and `Local` on one state dir; uvicorn
   at its default log level on a cut stream; `claude auth status --json` field names on the installed CLI.
+
+- **L2 (2026-11-30)**: v0.1.0 for local use. Built: the first-run risk notice (`liteaicli accept-risk`;
+  `serve` and `Local.from_config` refuse until it is accepted, `doctor` reports it), version 0.1.0,
+  `scripts/smoke.py` (the installed wheel alone: a stdlib fake upstream, `Local`, `serve` with a token, the 401
+  and 403 guards, `status`), live tests under `tests/live/` (skipped unless `LITEAICLI_LIVE=1`), CI package and
+  release jobs (a `v*` tag builds, checks the tag names the version, smoke-tests the wheel alone and publishes
+  that build), the README install guide. Codex review: approve, no findings.
+
+  **Live run on the owner's subscription** (`claude-haiku-5-5`, claude-agent-sdk 0.2.174 / CLI 2.1.310), all
+  passed: text; a tool call handed back and not run; structured output; a real incremental stream; `serve`
+  with the official `openai` SDK. The same prompt cost 715 tokens non-streamed (reported), 717 streamed without
+  `include_usage` (out-of-band usage) and 715 with it; the byte estimate was 100–210, so on the cli upstream
+  the estimate alone would undercount 3–7×, and reported usage is what holds the cap. An early-closed stream
+  counted 651 against a prompt side of 643 (estimate ~100). The CLI's own context varies by a few tokens per
+  run (638–645 for one prompt), so the early-close test matches within 5 %. **Marker check**: with a
+  marker-writing user `SessionStart` hook, a `UserPromptSubmit` hook and a plugin hook (via
+  `CLAUDE_CODE_PLUGIN_DIRS`) installed, a control `claude -p` call wrote all three markers and a call through
+  lite-aicli wrote none; the user settings were restored byte for byte (SHA-256 checked). Not tested: a
+  user-level MCP server (it lives in `~/.claude.json`, next to the sign-in state, which was not touched).
+  Seen: an "Event loop is closed" message from an SDK subprocess transport collected after the test loop ended
+  (no `claude` process was left).
 
 ## 15. Open questions
 
