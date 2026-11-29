@@ -5,15 +5,26 @@ parse -> prompt -> one SDK run -> reply. Written calls (a model that writes the 
 `_with_written_calls`.
 """
 
+import contextlib
 import json
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
 from lite_aicli.drivers.claude.prompt import to_sdk_prompt, written_calls
-from lite_aicli.drivers.claude.runner import TOOL_PREFIX, ClaudeRunner
-from lite_aicli.drivers.wire import ToolCall, ToolSpec, completion, ignored_params, parse_request
+from lite_aicli.drivers.claude.runner import TOOL_PREFIX, ClaudeRunner, RunResult, TextDelta
+from lite_aicli.drivers.wire import (
+    ChatRequest,
+    ToolCall,
+    ToolSpec,
+    chunk,
+    completion,
+    ignored_params,
+    parse_request,
+    tool_calls_wire,
+    usage_chunk,
+)
 
 FINISH_REASONS = {
     "end_turn": "stop",
@@ -79,7 +90,19 @@ class ClaudeDriver:
         run = await self._runner.run(
             to_sdk_prompt(parsed), parsed.model, schema=parsed.schema, tools=parsed.tools
         )
-        reply_id = f"chatcmpl-{self._new_id()}"
+        text, calls, finish = self._reply(parsed, run)
+        return completion(
+            id=f"chatcmpl-{self._new_id()}",
+            created=int(self._clock()),
+            model=parsed.model,
+            text=text,
+            tool_calls=calls,
+            finish_reason=finish,
+            usage=openai_usage(run.usage),
+        )
+
+    def _reply(self, parsed: ChatRequest, run: RunResult) -> tuple[str, tuple[ToolCall, ...], str]:
+        """(content, calls, finish reason) of a finished run; shared by complete and stream."""
         if run.structured is not None:
             text = json.dumps(run.structured, ensure_ascii=False, separators=(",", ":"))
         else:
@@ -90,15 +113,56 @@ class ClaudeDriver:
             text, calls = read_back_written_calls(text, parsed.tools, self._new_id)
             if calls:
                 finish = "tool_calls"
-        return completion(
-            id=reply_id,
-            created=int(self._clock()),
-            model=parsed.model,
-            text=text,
-            tool_calls=calls,
-            finish_reason=finish,
-            usage=openai_usage(run.usage),
+        return text, calls, finish
+
+    async def stream(self, request: Mapping[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
+        """Chunks of one reply: incremental for plain text, buffered with tools or a schema.
+
+        A DriverError from the run propagates after any chunks already sent; no final chunk
+        follows a failed run. The runner's generator is closed on every exit.
+        """
+        parsed = parse_request(request)  # first statement: a bad request yields nothing
+        reply_id = f"chatcmpl-{self._new_id()}"
+        created = int(self._clock())
+
+        def make_chunk(delta: Mapping[str, Any], finish: str | None = None) -> dict[str, Any]:
+            return chunk(
+                id=reply_id, created=created, model=parsed.model, delta=delta, finish_reason=finish
+            )
+
+        incremental = not parsed.tools and parsed.schema is None
+        sent_text = False
+        final: RunResult | None = None
+        role = make_chunk({"role": "assistant", "content": ""})
+        if incremental:
+            yield role  # buffered replies send it only once the run has finished
+        events = self._runner.events(
+            to_sdk_prompt(parsed),
+            parsed.model,
+            schema=parsed.schema,
+            tools=parsed.tools,
+            partial=incremental,
         )
+        async with contextlib.aclosing(events):
+            async for item in events:
+                if isinstance(item, TextDelta):
+                    sent_text = True
+                    yield make_chunk({"content": item.text})
+                else:
+                    final = item
+        assert final is not None  # events() ends with a RunResult or raises
+        text, calls, finish = self._reply(parsed, final)
+        if not incremental:
+            yield role
+        if text and not sent_text:
+            yield make_chunk({"content": text})
+        if calls:
+            yield make_chunk({"tool_calls": tool_calls_wire(calls, indexed=True)})
+        yield make_chunk({}, finish)
+        if parsed.include_usage:
+            yield usage_chunk(
+                id=reply_id, created=created, model=parsed.model, usage=openai_usage(final.usage)
+            )
 
     async def aclose(self) -> None:
         """Nothing to release in L0: each run owns and cleans up its own child process."""
