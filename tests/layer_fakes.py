@@ -76,6 +76,20 @@ class Feed:
         self.closed += 1
 
 
+class GatedFeed(Feed):
+    """A reply whose close waits for `gate`; `closing` is set once the close has begun."""
+
+    def __init__(self, *items: object, end: bool = True, status: int = 200) -> None:
+        super().__init__(*items, end=end, status=status)
+        self.gate = asyncio.Event()
+        self.closing = asyncio.Event()
+
+    async def close(self) -> None:
+        self.closing.set()
+        await self.gate.wait()
+        self.closed += 1
+
+
 class FakeUpstream:
     def __init__(
         self, name: str, models: tuple[str, ...], features: frozenset[str], max_concurrency: int

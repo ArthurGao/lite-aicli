@@ -15,6 +15,7 @@ import pytest
 from lite_aicli.drivers.claude.driver import ClaudeDriver
 from lite_aicli.drivers.claude.runner import ClaudeRunner, RunnerOptions
 from lite_aicli.upstreams import Upstreams
+from lite_aicli.upstreams import layer as layer_module
 from lite_aicli.upstreams.base import Upstream
 from lite_aicli.upstreams.cli import CliUpstream
 from lite_aicli.upstreams.config import FEATURES, CliUpstreamConfig, parse
@@ -40,6 +41,7 @@ from tests.layer_fakes import (
     Env,
     FakeUpstream,
     Feed,
+    GatedFeed,
     at,
     body,
     config,
@@ -1473,3 +1475,59 @@ async def test_the_reservation_carries_the_usage_so_far(tmp_path: Path) -> None:
     assert UsageStore(tmp_path / "s", Clock(at(29))).reserved_tokens() == 905
     await reply.aclose()
     await layer.aclose()
+
+
+async def _cancel_mid_stream(env: Env, feed: GatedFeed) -> asyncio.Task[None]:
+    """A consumer waiting on the next chunk, cancelled: the reply's close starts in its cleanup."""
+    env.a.feeds.append(feed)
+    reply = await env.layer.open(body())
+    got: list[bytes] = []
+
+    async def consume() -> None:
+        try:
+            async for c in reply.chunks:
+                got.append(c)
+        finally:
+            await reply.aclose()
+
+    task = asyncio.ensure_future(consume())
+    while not got:
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.wait_for(feed.closing.wait(), 1.0)
+    return task
+
+
+async def test_a_second_cancel_does_not_interrupt_an_upstream_close(tmp_path: Path) -> None:
+    env = Env(tmp_path, config(a_concurrency=1))
+    feed = GatedFeed(b"one", end=False)
+    task = await _cancel_mid_stream(env, feed)
+    task.cancel()  # the caller gives up again while the upstream is still cleaning up
+    await asyncio.sleep(0.01)
+    feed.gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1.0)
+    assert feed.closed == 1
+    assert [line.error for line in read_tail(env.state, 10)] == ["cancelled"]
+    await drain(await env.layer.open(body()))  # the slot is free
+
+
+@pytest.mark.layer_warnings  # a close that never ends is abandoned with a warning
+async def test_a_hung_upstream_close_is_abandoned_after_the_grace_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(layer_module, "CLOSE_GRACE_S", 0.1)
+    env = Env(tmp_path, config(a_concurrency=1))
+    feed = GatedFeed(b"one", end=False)  # the gate is never opened
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    task = await _cancel_mid_stream(env, feed)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1.0)
+    assert loop.time() - started < 0.6
+    assert feed.closed == 0
+    assert [line.error for line in read_tail(env.state, 10)] == ["cancelled"]
+    await drain(await env.layer.open(body()))  # the slot is free
+    warnings = [r.getMessage() for r in caplog.records if r.name == "lite_aicli.upstreams.layer"]
+    assert warnings == ["closing an upstream reply took over 0.1 s; it was abandoned"]

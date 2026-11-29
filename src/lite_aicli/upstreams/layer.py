@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from lite_aicli.upstreams.base import Upstream, UpstreamReply
+from lite_aicli.upstreams.base import Upstream, UpstreamReply, close_within
 from lite_aicli.upstreams.config import CliUpstreamConfig, Config, HttpUpstreamConfig
 from lite_aicli.upstreams.errors import (
     AicliError,
@@ -45,6 +45,7 @@ UPSTREAM_HEADER = "X-LiteAICLI-Upstream"
 _LOG_REPLY_LIMIT = 65_536
 _REREAD_S = 0.25  # how stale the day's total and the reservations may be while replies stream
 _TTL_MARGIN_S = 60.0  # a reservation outlives its upstream's timeout by this much
+CLOSE_GRACE_S = 10.0  # how long a reply's cleanup may take before it is abandoned
 
 
 def default_state_dir() -> Path:
@@ -548,17 +549,20 @@ class _Wrapped:
         if self._inner_closed:
             return
         self._inner_closed = True
-        try:
-            close = getattr(self._inner.chunks, "aclose", None)
-            if close is not None:
-                await close()
-        except Exception as exc:
-            _log.warning("closing an upstream's chunks failed (%s)", type(exc).__name__)
-        finally:
+
+        async def cleanup() -> None:
             try:
-                await self._inner.aclose()
+                close = getattr(self._inner.chunks, "aclose", None)
+                if close is not None:
+                    await close()
             except Exception as exc:
-                _log.warning("closing an upstream reply failed (%s)", type(exc).__name__)
+                _log.warning("closing an upstream's chunks failed (%s)", type(exc).__name__)
+            finally:
+                await self._inner.aclose()
+
+        # Its own task: a cancelled caller (the usual mid-stream cancel) cannot cut an upstream's
+        # cleanup short, and a hung one is abandoned after CLOSE_GRACE_S.
+        await close_within(cleanup, CLOSE_GRACE_S, _log, "an upstream reply")
 
     def _usage_so_far(self) -> int:
         """What a trusted upstream says the run used so far (0 when it says nothing): the running

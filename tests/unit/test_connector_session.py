@@ -27,6 +27,7 @@ from lite_aicli.protocol import (
     encode,
     split_chunk,
 )
+from lite_aicli.upstreams import layer as layer_module
 from lite_aicli.upstreams.config import parse
 from lite_aicli.upstreams.errors import (
     AicliError,
@@ -40,7 +41,7 @@ from lite_aicli.upstreams.errors import (
     UsageUnavailable,
 )
 from lite_aicli.upstreams.log import read_tail
-from tests.layer_fakes import SSE, Env, Feed, body, config
+from tests.layer_fakes import SSE, Env, Feed, GatedFeed, body, config, drain
 
 PATH = "/v1/chat/completions"
 JSON = (("content-type", "application/json"),)
@@ -513,20 +514,6 @@ async def test_frames_that_are_not_requests_are_ignored_and_logged_by_type(
 # ---- bounds, slow closes, closed session --------------------------------------------------------
 
 
-class GatedFeed(Feed):
-    """A reply whose close waits for `gate`; `closing` is set once the close has begun."""
-
-    def __init__(self, *items: object, end: bool = True, status: int = 200) -> None:
-        super().__init__(*items, end=end, status=status)
-        self.gate = asyncio.Event()
-        self.closing = asyncio.Event()
-
-    async def close(self) -> None:
-        self.closing.set()
-        await self.gate.wait()
-        self.closed += 1
-
-
 class BlockingSend(Recorder):
     """Records frames; a frame whose type is in `block` never returns until `release` is set."""
 
@@ -616,3 +603,97 @@ async def test_after_aclose_every_frame_is_ignored(
         "ignored a frame of type Request: the session is closed",
         "ignored a frame of type Cancel: the session is closed",
     ]
+
+
+async def test_cancel_while_waiting_on_a_chunk_lets_the_upstream_close_finish(env: Env) -> None:
+    feed = GatedFeed(b"first", end=False)
+    env.a.feeds.append(feed)
+    sent = Recorder()
+    session = Session(env.layer, sent)
+    await session.handle(request("r1"))
+    await sent.until(lambda fs: len(fs) == 2)  # the task now waits on the next chunk
+    await session.handle(Cancel("r1"))
+    await asyncio.wait_for(feed.closing.wait(), 1.0)
+    asyncio.get_running_loop().call_later(0.1, feed.gate.set)
+    with pytest.raises(TimeoutError):  # the outer timeout cancels aclose and its tasks again
+        await asyncio.wait_for(session.aclose(), 0.02)
+    await settle(lambda: session.in_flight == 0)
+    assert feed.closed == 1
+    assert [type(f) for f in sent.frames] == [Head, Chunk]
+
+
+@pytest.mark.layer_warnings  # the layer abandons the hung close with a warning
+@pytest.mark.parametrize("where", ["mid_stream", "after_the_reply"])
+async def test_a_hung_close_is_abandoned_after_the_grace_period(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    where: str,
+) -> None:
+    monkeypatch.setattr(layer_module, "CLOSE_GRACE_S", 0.1)
+    env = Env(tmp_path, config(a_concurrency=1))
+    sent = Recorder()
+    session = Session(env.layer, sent, close_grace_s=0.1)
+    if where == "mid_stream":
+        feed = GatedFeed(b"first", end=False)  # the gate never opens
+        env.a.feeds.append(feed)
+        await session.handle(request("r1"))
+        await sent.until(lambda fs: len(fs) == 2)
+        await session.handle(Cancel("r1"))
+    else:
+        feed = GatedFeed(b"\xff")  # unsupported body: the close runs in the task's cleanup
+        env.a.feeds.append(feed)
+        await session.handle(request("r1"))
+    await asyncio.wait_for(feed.closing.wait(), 1.0)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(session.aclose(), 0.02)
+    await asyncio.wait_for(session.aclose(), 1.0)
+    assert loop.time() - started < 0.6
+    assert session.in_flight == 0
+    assert feed.closed == 0
+    await drain(await env.layer.open(body()))  # the layer's one slot is free again
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "closing an upstream reply took over 0.1 s; it was abandoned" in warned
+
+
+async def test_a_request_waiting_at_the_cap_is_logged_when_the_session_closes(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="lite_aicli.connector")
+    send = BlockingSend(Error)
+    session = Session(env.layer, send)
+    for i in range(12):
+        await session.handle(request(f"r{i}", path="/v1/nope"))
+    waiting = asyncio.create_task(session.handle(request("late")))
+    await asyncio.sleep(0.01)
+    assert not waiting.done()
+    await asyncio.wait_for(session.aclose(), 1.0)
+    await asyncio.wait_for(waiting, 1.0)
+    logged = [r.getMessage() for r in caplog.records if r.name.startswith("lite_aicli.connector")]
+    assert logged.count("ignored a frame of type Request: the session is closed") == 1
+    assert send.of("late") == []
+
+
+@pytest.mark.layer_warnings  # the layer abandons the hung close later, with its own warning
+async def test_the_session_grace_bounds_aclose_even_when_the_layer_waits_longer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(layer_module, "CLOSE_GRACE_S", 0.5)
+    env = Env(tmp_path, config(a_concurrency=1))
+    feed = GatedFeed(b"\xff")  # unsupported body: the close runs in the task's cleanup
+    env.a.feeds.append(feed)
+    session = Session(env.layer, Recorder(), close_grace_s=0.05)
+    await session.handle(request("r1"))
+    await asyncio.wait_for(feed.closing.wait(), 1.0)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await asyncio.wait_for(session.aclose(), 1.0)
+    assert loop.time() - started < 0.3
+    warned = [r.getMessage() for r in caplog.records if r.name == "lite_aicli.connector.session"]
+    assert warned == ["closing a reply took over 0.05 s; it was abandoned"]
+    # The layer gives up on its own grace and frees the slot.
+    await asyncio.wait_for(feed.closing.wait(), 1.0)
+    await asyncio.sleep(0.6)
+    await drain(await env.layer.open(body()))

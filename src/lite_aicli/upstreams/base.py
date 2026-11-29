@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -14,6 +16,38 @@ REPLY_HEADERS = frozenset({"content-type", "retry-after", IGNORED_HEADER})
 def reply_header_allowed(name: str) -> bool:
     lowered = name.lower()
     return lowered in REPLY_HEADERS or lowered.startswith("x-llmgw-")
+
+
+async def close_within(
+    close: Callable[[], Coroutine[Any, Any, None]], grace_s: float, log: logging.Logger, what: str
+) -> None:
+    """Run `close()` as its own task and wait for it, at most `grace_s` seconds.
+
+    A cancellation of the caller does not interrupt the close: it is re-raised once the close
+    ended or was abandoned. A close still running after `grace_s` is cancelled and left with a
+    warning, so no caller waits forever on a hung upstream. Failures are logged by type only.
+    """
+    loop = asyncio.get_running_loop()
+    # Eager: a close that never suspends ends here, with no extra turn of the loop before the
+    # caller goes on (the slot is freed as soon as it was before).
+    task: asyncio.Task[None] = asyncio.Task(close(), loop=loop, eager_start=True)
+    deadline = loop.time() + grace_s
+    cancelled = False
+    while not task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            log.warning("closing %s took over %g s; it was abandoned", what, grace_s)
+            task.cancel()
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # never "unretrieved"
+            break
+        try:
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError:
+            cancelled = True
+    if task.done() and not task.cancelled() and task.exception() is not None:
+        log.warning("closing %s failed (%s)", what, type(task.exception()).__name__)
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 @dataclass(frozen=True)

@@ -33,7 +33,7 @@ from lite_aicli.protocol import (
     encode,
     split_chunk,
 )
-from lite_aicli.upstreams.base import UpstreamReply, reply_header_allowed
+from lite_aicli.upstreams.base import UpstreamReply, close_within, reply_header_allowed
 from lite_aicli.upstreams.config import CliUpstreamConfig
 from lite_aicli.upstreams.errors import (
     AicliError,
@@ -55,6 +55,8 @@ _log = logging.getLogger(__name__)
 Send = Callable[[Frame], Awaitable[None]]
 
 # The one method and path the connector serves, compared as raw strings (design §5.3).
+CLOSE_GRACE_S = 10.0  # how long closing a reply may take before it is abandoned
+
 _METHOD = "POST"
 _PATH = "/v1/chat/completions"
 
@@ -147,23 +149,6 @@ def _head(rid: str, reply: UpstreamReply) -> Head | None:
     return head
 
 
-async def _close(reply: UpstreamReply) -> None:
-    """Close a reply to the end even when the task is cancelled meanwhile, then re-raise that."""
-    closing = asyncio.ensure_future(reply.aclose())
-    cancelled = False
-    while not closing.done():
-        try:
-            await asyncio.shield(closing)
-        except asyncio.CancelledError:
-            if closing.cancelled():
-                break
-            cancelled = True
-    if not closing.cancelled() and closing.exception() is not None:
-        _log.warning("closing a reply failed (%s)", type(closing.exception()).__name__)
-    if cancelled:
-        raise asyncio.CancelledError
-
-
 class _SendFailed(Exception):
     """`send` raised: the link to the hub is gone, so nothing more is sent for the request."""
 
@@ -176,9 +161,12 @@ class Session:
     piling up tasks.
     """
 
-    def __init__(self, upstreams: Upstreams, send: Send) -> None:
+    def __init__(
+        self, upstreams: Upstreams, send: Send, *, close_grace_s: float = CLOSE_GRACE_S
+    ) -> None:
         self._upstreams = upstreams
         self._send = send
+        self._grace = close_grace_s
         self._names = frozenset(u.name for u in upstreams.upstreams)
         self._cap = sum(u.max_concurrency for u in upstreams.upstreams) + 8
         self._by_id: dict[str, asyncio.Task[None]] = {}  # requests the hub may still cancel
@@ -234,6 +222,7 @@ class Session:
         while len(self._live) >= self._cap:
             await asyncio.wait(set(self._live), return_when=asyncio.FIRST_COMPLETED)
             if self._closed:
+                _log.info("ignored a frame of type Request: the session is closed")
                 return
         rid = req.id
         if rid in self._by_id:
@@ -308,7 +297,7 @@ class Session:
             _log.info("stopped a request: could not send to the hub (%s)", exc)
             return
         finally:
-            await _close(reply)
+            await close_within(reply.aclose, self._grace, _log, "a reply")
         await self._refuse(last)
 
     async def _relay(self, rid: str, reply: UpstreamReply) -> Error | End:
