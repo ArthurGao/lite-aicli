@@ -22,6 +22,7 @@ CLI 2.1.310):
   stream events; text deltas are passed on as TextDelta.
 """
 
+import os
 import re
 import shutil
 import tempfile
@@ -58,8 +59,13 @@ from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude.prompt import SdkPrompt
 from lite_aicli.drivers.wire import ToolCall, ToolSpec
 
-# Never in the CLI's environment, or the call bills the API or goes elsewhere (design §5.4).
+# Never in the CLI's environment, or the call bills the API or goes elsewhere (design §5.4):
+# these three are always unset, and so is every variable present whose name has one of the
+# prefixes (provider switches such as CLAUDE_CODE_USE_BEDROCK, other Anthropic endpoints and
+# keys). The rule is a prefix, not a list, because the CLI keeps adding such variables.
+# CLAUDE_CODE_OAUTH_TOKEN is a subscription sign-in and stays.
 SCRUBBED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
+SCRUBBED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
 # apiKeySource values (SystemMessage init) meaning the CLI is about to bill an API key.
 API_BILLED_KEY_SOURCES = frozenset({"ANTHROPIC_API_KEY", "apiKeyHelper"})
 CLIENT_SERVER = "client"  # the in-process MCP server carrying the host's tools
@@ -94,16 +100,31 @@ class RunResult:
 
 
 class ScrubbedEnvTransport(SubprocessCLITransport):
-    """Subprocess transport whose CLI process never sees Anthropic API credentials."""
+    """Subprocess transport whose CLI process never sees Anthropic API credentials, a provider
+    switch or another Anthropic endpoint."""
 
     def _build_command(self) -> list[str]:  # verified: claude-agent-sdk 0.2.174
-        unset = [arg for name in SCRUBBED_ENV for arg in ("-u", name)]
+        # verified: claude-agent-sdk 0.2.174 - connect() builds the command first, then spawns it
+        # with os.environ + options.env; `env -u` acts on that merged environment, but its list is
+        # read from os.environ here, so a scrubbed name arriving only through options.env would
+        # pass. The runner never sets options.env: anything that does is a programming error.
+        carried = sorted(n for n in self._options.env if _scrubbed(n))
+        if carried:
+            raise RuntimeError(f"options.env may not carry {', '.join(carried)}")
+        present = sorted(
+            n for n in os.environ if _scrubbed(n) and n not in SCRUBBED_ENV and "=" not in n
+        )
+        unset = [arg for name in (*SCRUBBED_ENV, *present) for arg in ("-u", name)]
         return ["/usr/bin/env", *unset, *super()._build_command()]
 
     async def _check_claude_version(self) -> None:  # verified: claude-agent-sdk 0.2.174
         # The SDK probes `claude -v` before every spawn, without the env scrub above and inside
         # our concurrency slot. It runs its own bundled, version-matched CLI, so skip the probe.
         return None
+
+
+def _scrubbed(name: str) -> bool:
+    return name in SCRUBBED_ENV or name.startswith(SCRUBBED_PREFIXES)
 
 
 class ClaudeRunner:
