@@ -508,3 +508,111 @@ async def test_frames_that_are_not_requests_are_ignored_and_logged_by_type(
         "ignored a frame of type Unknown from the hub",
     ]
     await session.aclose()
+
+
+# ---- bounds, slow closes, closed session --------------------------------------------------------
+
+
+class GatedFeed(Feed):
+    """A reply whose close waits for `gate`; `closing` is set once the close has begun."""
+
+    def __init__(self, *items: object, end: bool = True, status: int = 200) -> None:
+        super().__init__(*items, end=end, status=status)
+        self.gate = asyncio.Event()
+        self.closing = asyncio.Event()
+
+    async def close(self) -> None:
+        self.closing.set()
+        await self.gate.wait()
+        self.closed += 1
+
+
+class BlockingSend(Recorder):
+    """Records frames; a frame whose type is in `block` never returns until `release` is set."""
+
+    def __init__(self, *block: type) -> None:
+        super().__init__()
+        self.block = block
+        self.release = asyncio.Event()
+
+    async def __call__(self, frame: Frame) -> None:
+        await super().__call__(frame)
+        if isinstance(frame, self.block):
+            await self.release.wait()
+
+
+async def test_handle_waits_at_the_task_cap_while_send_is_stuck(env: Env) -> None:
+    send = BlockingSend(Error)
+    session = Session(env.layer, send)
+    cap = 2 + 2 + 8  # upstream a and b allow 2 each
+    big = body(model="m1", note="x" * 100_000)
+    for i in range(cap):
+        await session.handle(request(f"r{i}", path="/v1/nope", data=big))
+    await send.until(lambda fs: len(fs) == cap)
+    assert session.in_flight == cap
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(session.handle(request("over", path="/v1/nope")), 0.05)
+    assert session.in_flight == cap
+    assert [f.id for f in send.frames if isinstance(f, Error)] == [f"r{i}" for i in range(cap)]
+    # Once send moves again, the waiting request is taken.
+    send.release.set()
+    await asyncio.wait_for(session.handle(request("next")), 1.0)
+    await send.ended("next")
+    assert session.in_flight <= cap
+    await session.aclose()
+
+
+async def test_cancel_returns_at_once_and_aclose_waits_for_a_slow_close(env: Env) -> None:
+    send = BlockingSend(Chunk)
+    feed = GatedFeed(b"first", end=False)
+    env.a.feeds.append(feed)
+    session = Session(env.layer, send)
+    await session.handle(request("r1"))
+    await send.until(lambda fs: len(fs) == 2)  # head, then the chunk whose send never returns
+    await asyncio.wait_for(session.handle(Cancel("r1")), 0.5)
+    await asyncio.wait_for(feed.closing.wait(), 1.0)
+    assert feed.closed == 0
+    closer = asyncio.create_task(session.aclose())
+    await asyncio.sleep(0.05)
+    assert not closer.done()
+    feed.gate.set()
+    await asyncio.wait_for(closer, 1.0)
+    assert feed.closed == 1
+    assert session.in_flight == 0
+    assert [type(f) for f in send.frames] == [Head, Chunk]
+
+
+async def test_a_second_cancel_during_the_close_does_not_interrupt_it(env: Env) -> None:
+    feed = GatedFeed(b"\xff")  # unsupported body: the close runs in the request's own cleanup
+    env.a.feeds.append(feed)
+    sent = Recorder()
+    session = Session(env.layer, sent)
+    await session.handle(request("r1"))
+    await asyncio.wait_for(feed.closing.wait(), 1.0)
+    # The hub reuses the id while the first request is still closing: that cancels it.
+    await asyncio.wait_for(session.handle(request("r1")), 0.5)
+    await sent.until(lambda fs: any(isinstance(f, Error) and f.code == "protocol" for f in fs))
+    await asyncio.sleep(0.01)
+    feed.gate.set()
+    await asyncio.wait_for(session.aclose(), 1.0)
+    assert feed.closed == 1
+    assert [e.error for e in read_tail(env.state, 10)] == ["closed"]
+
+
+async def test_after_aclose_every_frame_is_ignored(
+    env: Env, sent: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="lite_aicli.connector")
+    session = Session(env.layer, sent)
+    await session.aclose()
+    await session.handle(request("r1"))
+    await session.handle(Cancel("r1"))
+    await asyncio.sleep(0.01)
+    assert sent.frames == []
+    assert session.in_flight == 0
+    assert env.calls() == 0
+    logged = [r.getMessage() for r in caplog.records if r.name.startswith("lite_aicli.connector")]
+    assert logged == [
+        "ignored a frame of type Request: the session is closed",
+        "ignored a frame of type Cancel: the session is closed",
+    ]
