@@ -54,3 +54,14 @@ def test_upstream_errors_load_only_the_standard_library() -> None:
         "or m.split('.')[0] in {'httpx', 'anyio', 'claude_agent_sdk'}))"
     )
     assert _run(code) == "[]"
+
+
+def test_importing_the_cli_upstream_does_not_load_the_sdk_until_one_is_built() -> None:
+    code = (
+        "import lite_aicli.upstreams.cli as cli, sys;"
+        "from lite_aicli.upstreams.config import CliUpstreamConfig;"
+        "print('claude_agent_sdk' in sys.modules);"
+        "cli.CliUpstream(CliUpstreamConfig(name='n', driver='claude', models=('m',)));"
+        "print('claude_agent_sdk' in sys.modules)"
+    )
+    assert _run(code).split() == ["False", "True"]

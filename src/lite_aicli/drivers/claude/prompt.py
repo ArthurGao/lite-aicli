@@ -68,7 +68,14 @@ def _tool_call(call: ToolCall) -> str:
 
 
 _WRITTEN_CALL = re.compile(r'<tool_call\b[^>]*?\bname="([^"]+)"[^>]*>')
-_DECODER = json.JSONDecoder()
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+# NaN, Infinity and -Infinity are not JSON: the hook refuses them, so such a call has no args.
+_DECODER = json.JSONDecoder(parse_constant=_refuse_constant)
 # Bounds on reading a reply back: each tag must not copy the whole rest of the text.
 _MAX_WRITTEN_CALLS = 16
 _MAX_ARGS_CHARS = 64_000
@@ -104,7 +111,7 @@ def written_calls(text: str) -> list[WrittenCall]:
             value, used = _DECODER.raw_decode(body)
             if isinstance(value, dict):
                 args, end = _unescaped(value), at + used
-        except (json.JSONDecodeError, RecursionError):  # deep nesting raises RecursionError
+        except (ValueError, RecursionError):  # bad JSON or a non-finite number; deep nesting
             pass
         calls.append(WrittenCall(m.start(), m.group(1), args, end))
     return calls

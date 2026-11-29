@@ -6,7 +6,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-REPLY_HEADERS = frozenset({"content-type", "retry-after"})  # plus any "x-llmgw-*"
+REPLY_HEADERS = frozenset({"content-type", "retry-after", "x-liteaicli-ignored-params"})
+# plus any "x-llmgw-*"
 
 
 def reply_header_allowed(name: str) -> bool:

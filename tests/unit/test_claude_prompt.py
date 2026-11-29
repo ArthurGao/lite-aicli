@@ -1,5 +1,6 @@
 from typing import Any
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -306,3 +307,13 @@ def test_offered_tools_without_tool_history_end_with_the_reply_instruction() -> 
 def test_an_empty_object_ends_past_its_brace() -> None:
     (call,) = written_calls('<tool_call name="f">{}</tool_call>')
     assert (call.args, call.end) == ({}, len('<tool_call name="f">{}'))
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_non_finite_number_in_arguments_is_not_a_written_call(constant: str) -> None:
+    text = f'<tool_call id="a" name="mcp__client__get_weather">{{"x":{constant}}}</tool_call>'
+
+    [call] = written_calls(text)
+
+    assert call.args is None
+    assert call.end == text.index(">") + 1  # just past the tag: no JSON object was read
