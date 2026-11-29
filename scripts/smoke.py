@@ -3,9 +3,17 @@
 Against a stdlib fake OpenAI-compatible server on an ephemeral loopback port: the risk notice is
 required and accepted, `Local.from_config` answers non-streamed and streamed, `liteaicli serve`
 answers JSON and SSE and refuses a request without the token or with an `Origin`, and
-`liteaicli status` counts the four requests. Uses only the installed package and the standard
-library. Run with `python -I` from outside the repository, so the installed package is the one
-imported; it writes only into a temporary directory (HOME points there for the subprocesses).
+`liteaicli status` counts the four requests. Then the tunnel (design §14 A3): a pairing token
+from `liteaicli hub token create`, `liteaicli hub serve` and `liteaicli connect` as subprocesses on
+loopback (an `http` upstream to the same fake), and one call through the facade, with the official
+`openai` SDK when it is installed in this environment, else with httpx; both stop on SIGTERM with
+exit 0. Needs the `serve`, `connect` and `hub` extras.
+
+Uses only the installed package, its dependencies and the standard library. Run with `python -I`
+from outside the repository, so the installed package is the one imported; it writes only into a
+temporary directory (HOME points there for the subprocesses). Every subprocess has a hard
+timeout and is killed on the way out, whatever ends the script (a failed check, an exception,
+SIGTERM, or the overall deadline).
 """
 
 from __future__ import annotations
@@ -14,6 +22,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -25,7 +34,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import IO, Any, ClassVar
+
+import httpx
 
 import lite_aicli
 from lite_aicli import ConfigError, Local
@@ -35,6 +46,9 @@ TOKEN = "smoke-token"
 PIECES = ["hello", " from", " the fake"]
 ANSWER = "".join(PIECES)
 USAGE = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+ACCOUNT = "smoke"
+FACADE_KEY = "smoke-facade-key-" + "f" * 32  # hub serve asks for at least 32 characters
+OVERALL_S = 180  # the whole script; past it every child is killed and the script exits 1
 
 
 def check(ok: bool, what: str) -> None:
@@ -163,6 +177,52 @@ def liteaicli(env: dict[str, str], cwd: Path, *args: str) -> subprocess.Complete
     )
 
 
+# --- subprocesses that cannot outlive the script ----------------------------------------------
+
+_CHILDREN: list[subprocess.Popen[bytes]] = []
+
+
+def kill_children() -> None:
+    """Kill every child still running (idempotent; safe from the watchdog thread)."""
+    for proc in _CHILDREN:
+        if proc.poll() is None:
+            proc.kill()
+    for proc in _CHILDREN:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def spawn(
+    args: list[str], env: dict[str, str], cwd: Path, log: IO[bytes]
+) -> subprocess.Popen[bytes]:
+    exe = Path(sys.executable).parent / "liteaicli"
+    proc = subprocess.Popen(
+        [str(exe), *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=log
+    )
+    _CHILDREN.append(proc)
+    return proc
+
+
+def stop(proc: subprocess.Popen[bytes], what: str, log: Path, *, uvicorn: bool = False) -> None:
+    """SIGTERM, then a clean exit within 15 s (killed otherwise): exit 0, or for a uvicorn
+    server a graceful shutdown ending in the signal itself (uvicorn 0.55.0 re-raises a captured
+    SIGTERM once it has shut down, `Server.capture_signals`, so the process ends by SIGTERM)."""
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+    try:
+        code = proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        check(False, f"{what} did not stop within 15 s of SIGTERM: {log.read_text()}")
+    text = log.read_text()
+    graceful = "Application shutdown complete." in text and "Finished server process" in text
+    clean = code == 0 or (uvicorn and code == -signal.SIGTERM and graceful)
+    check(clean, f"{what} exited {code} on SIGTERM: {text}")
+
+
 # --- the checks -----------------------------------------------------------------------------------
 
 
@@ -182,11 +242,8 @@ def through_serve(env: dict[str, str], cwd: Path) -> None:
     port = free_port()
     base = f"http://127.0.0.1:{port}/v1"
     auth = {"Authorization": f"Bearer {TOKEN}"}
-    log = (cwd / "serve.log").open("w")
-    exe = Path(sys.executable).parent / "liteaicli"
-    proc = subprocess.Popen(
-        [str(exe), "serve", "--port", str(port)], env=env, cwd=cwd, stdout=log, stderr=log
-    )
+    log = (cwd / "serve.log").open("wb")
+    proc = spawn(["serve", "--port", str(port)], env, cwd, log)
     try:
         deadline = time.monotonic() + 30
         while True:
@@ -225,7 +282,147 @@ def through_serve(env: dict[str, str], cwd: Path) -> None:
         log.close()
 
 
+def facade_call(base: str) -> tuple[str, dict[str, str], str]:
+    """(content, X-LiteAICLI-* headers, client) of one call through the facade; never a proxy
+    (each client is built with `trust_env=False`)."""
+    request: dict[str, Any] = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        import httpx2  # the openai SDK's own HTTP client
+        import openai
+    except ImportError:
+        with httpx.Client(trust_env=False, timeout=30) as http:
+            reply = http.post(
+                f"{base}/chat/completions",
+                json=request,
+                headers={"Authorization": f"Bearer {FACADE_KEY}"},
+            )
+        check(reply.status_code == 200, f"facade {reply.status_code}: {reply.text}")
+        content = reply.json()["choices"][0]["message"]["content"]
+        headers, client = dict(reply.headers), "httpx"
+    else:
+        with httpx2.Client(trust_env=False, timeout=30) as http2:
+            sdk = openai.OpenAI(base_url=base, api_key=FACADE_KEY, max_retries=0, http_client=http2)
+            raw = sdk.chat.completions.with_raw_response.create(**request)
+            content = raw.parse().choices[0].message.content or ""
+            headers, client = dict(raw.headers), "openai"
+    ours = {k.lower(): v for k, v in headers.items() if k.lower().startswith("x-liteaicli-")}
+    return content, ours, client
+
+
+def through_hub(env: dict[str, str], root: Path, fake_port: int) -> str:
+    """Pair, serve the hub, connect, call through the facade, stop both; the client used."""
+    hub_port = free_port()
+    token_store = root / "hub-tokens.json"
+    created = liteaicli(
+        env,
+        root,
+        "hub",
+        "token",
+        "create",
+        "--account",
+        ACCOUNT,
+        "--label",
+        "smoke",
+        "--file",
+        str(token_store),
+    )
+    check(created.returncode == 0, f"hub token create: {created.stderr}")
+    token = created.stdout.strip()
+    check(token.startswith("lac_") and token not in created.stderr, "the token printed once")
+    token_file = root / "token"
+    token_file.write_text(token + "\n")
+    token_file.chmod(0o600)
+    connect_config = root / "connect.toml"
+    connect_config.write_text(
+        f'hub = "http://127.0.0.1:{hub_port}/connect"\n'
+        f'token_file = "{token_file}"\n\n'
+        "[upstreams.fake]\n"
+        'kind = "http"\n'
+        f'base_url = "http://127.0.0.1:{fake_port}"\n'
+        f'models = ["{MODEL}"]\n'
+    )
+    connect_config.chmod(0o600)
+
+    hub_log_path, connect_log_path = root / "hub.log", root / "connect.log"
+    hub_env = {**env, "LITEAICLI_FACADE_KEY": FACADE_KEY}
+    connect_env = {k: v for k, v in env.items() if k != "LITEAICLI_TOKEN"}
+    base = f"http://127.0.0.1:{hub_port}/a/{ACCOUNT}/v1"
+    with hub_log_path.open("wb") as hub_log, connect_log_path.open("wb") as connect_log:
+        hub = spawn(
+            ["hub", "serve", "--port", str(hub_port), "--tokens", str(token_store)],
+            hub_env,
+            root,
+            hub_log,
+        )
+        connector = spawn(
+            ["connect", "--config", str(connect_config)], connect_env, root, connect_log
+        )
+        try:
+            # The facade lists the models once the connector is attached (503 until then).
+            deadline = time.monotonic() + 30
+            auth = {"Authorization": f"Bearer {FACADE_KEY}"}
+            while True:
+                check(hub.poll() is None, f"hub serve exited early: {hub_log_path.read_text()}")
+                check(
+                    connector.poll() is None,
+                    f"connect exited early: {connect_log_path.read_text()}",
+                )
+                check(
+                    time.monotonic() < deadline,
+                    f"no connector attached within 30 s: {connect_log_path.read_text()}",
+                )
+                try:
+                    status, _, raw = call(f"{base}/models", headers=auth)
+                    if status == 200:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            check(json.loads(raw)["data"][0]["id"] == MODEL, f"facade models {raw!r}")
+
+            content, headers, client = facade_call(base)
+            check(content == ANSWER, f"facade reply {content!r}")
+            expected = {
+                "x-liteaicli-account": ACCOUNT,
+                "x-liteaicli-upstream": "fake",
+                "x-liteaicli-connector": version("lite-aicli"),
+            }
+            check(headers == expected, f"facade headers {headers}")
+
+            stop(connector, "connect", connect_log_path)
+            stop(hub, "hub serve", hub_log_path, uvicorn=True)
+        finally:
+            kill_children()
+    logged = connect_log_path.read_text()
+    check(f"connected to the hub as account {ACCOUNT}" in logged, f"connect log: {logged}")
+    for name in (hub_log_path, connect_log_path):
+        check(token not in name.read_text(), f"{name.name} holds no token")
+    return client
+
+
+def _on_sigterm(signum: int, frame: object) -> None:
+    raise SystemExit(f"smoke: FAIL: stopped by signal {signum}")
+
+
+def _watchdog() -> None:
+    print(f"smoke: FAIL: over {OVERALL_S} s; killing every child", file=sys.stderr, flush=True)
+    kill_children()
+    os._exit(1)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    watchdog = threading.Timer(OVERALL_S, _watchdog)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        run_checks()
+    finally:
+        watchdog.cancel()
+        kill_children()
+
+
+def run_checks() -> None:
     check(lite_aicli.__version__ == version("lite-aicli"), "__version__ matches the metadata")
     fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAI)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
@@ -274,10 +471,21 @@ def main() -> None:
             counted = re.search(r"requests (\d+) of 100", status.stdout)
             check(counted is not None and int(counted.group(1)) == 4, f"status: {status.stdout}")
             check(len(FakeOpenAI.seen) == 4, f"the fake upstream saw {len(FakeOpenAI.seen)}")
+
+            client = through_hub(env, root, fake.server_address[1])
+            check(len(FakeOpenAI.seen) == 5, f"the fake upstream saw {len(FakeOpenAI.seen)}")
+            sent = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
+            check(
+                FakeOpenAI.seen[-1] == sent, f"the tunnel changed the body: {FakeOpenAI.seen[-1]}"
+            )
     finally:
         fake.shutdown()
         fake.server_close()
-    summary = {"lite-aicli": version("lite-aicli"), "upstream_requests": len(FakeOpenAI.seen)}
+    summary = {
+        "lite-aicli": version("lite-aicli"),
+        "upstream_requests": len(FakeOpenAI.seen),
+        "facade_client": client,
+    }
     print(status.stdout, end="")
     print(json.dumps(summary), "ok")
 

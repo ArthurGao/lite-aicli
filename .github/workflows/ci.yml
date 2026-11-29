@@ -23,9 +23,11 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest
 
-  # Users install the release wheel by URL (design §13, §14 L2): build it, install it alone with
-  # the `serve` extra in a clean environment and run scripts/smoke.py there (a fake upstream on
-  # loopback; no real CLI). On a v* tag the release job publishes exactly what this job built.
+  # Users install the release wheel by URL (design §13, §14 L2, A3): build it, install it alone
+  # with the `serve`, `connect` and `hub` extras in a clean environment and run scripts/smoke.py
+  # there (a fake upstream on loopback; `liteaicli serve`, then `hub serve` + `connect` as
+  # subprocesses; no real CLI). The openai SDK is not installed here, so the smoke calls the
+  # facade with httpx. On a v* tag the release job publishes exactly what this job built.
   package:
     runs-on: ubuntu-latest
     steps:
@@ -42,7 +44,7 @@ jobs:
       - name: the wheel works from a clean venv
         run: |
           uv venv --python 3.12 /tmp/clean
-          uv pip install --python /tmp/clean "$(ls dist/*.whl)[serve]"
+          uv pip install --python /tmp/clean "$(ls dist/*.whl)[serve,connect,hub]"
           cd /tmp && /tmp/clean/bin/python -I "$GITHUB_WORKSPACE/scripts/smoke.py"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
         with:
