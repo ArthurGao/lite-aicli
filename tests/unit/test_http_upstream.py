@@ -55,6 +55,7 @@ async def test_body_bytes_and_headers_arrive_exactly(fake: FakeOpenAI) -> None:
             ("host", f"127.0.0.1:{fake.port}"),
             ("content-type", "application/json"),
             ("accept", "application/json"),
+            ("accept-encoding", "identity"),
             ("content-length", str(len(raw))),
         ]
     )
@@ -130,11 +131,11 @@ async def test_redirect_is_passed_through_not_followed(fake: FakeOpenAI) -> None
     up = make(fake.port)
     raw, parsed = body_for("redirect")
     reply = await up.open(raw, parsed)
-    await drain(reply)
+    assert b"".join(await drain(reply)) == b'{"moved": true}'
     await reply.aclose()
     await up.aclose()
     assert reply.status == 302
-    assert "location" not in reply.headers
+    assert reply.headers == {"content-type": "application/json"}
     assert [r["path"] for r in fake.requests] == ["/v1/chat/completions"]
 
 
@@ -281,3 +282,171 @@ async def test_https_keeps_the_host_name_for_the_tls_check() -> None:
     assert req.url.host in {"127.0.0.1", "::1"}
     assert req.extensions["sni_hostname"] == "localhost"
     assert req.headers["host"] == "localhost:8443"
+
+
+async def test_a_cookie_set_by_a_reply_is_never_replayed(fake: FakeOpenAI) -> None:
+    up = make(fake.port)
+    raw, parsed = body_for("cookie")
+    for _ in range(2):
+        reply = await up.open(raw, parsed)
+        await drain(reply)
+        await reply.aclose()
+    await up.aclose()
+    assert len(fake.requests) == 2
+    assert all("cookie" not in dict(r["headers"]) for r in fake.requests)
+
+
+@pytest.mark.parametrize("key", ["caf\u00e9", "ab\r\nX-Evil: 1", "ab\x7fcd"])
+async def test_an_invalid_api_key_is_refused_without_echoing_it(
+    fake: FakeOpenAI, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setenv("LITEAICLI_TEST_KEY", key)
+    up = make(fake.port, api_key_env="LITEAICLI_TEST_KEY")
+    raw, parsed = body_for("json")
+    with pytest.raises(UpstreamUnreachable) as err:
+        await up.open(raw, parsed)
+    await up.aclose()
+    assert err.value.message == (
+        "upstream 'local' refused: LITEAICLI_TEST_KEY holds an invalid value"
+    )
+    assert fake.requests == []
+
+
+async def test_a_build_failure_is_mapped_not_leaked(fake: FakeOpenAI) -> None:
+    # A header value httpx cannot encode must not escape as a bare exception.
+    up = make(fake.port)
+    up._host_header = "bad\u00e9host"
+    raw, parsed = body_for("json")
+    with pytest.raises(UpstreamUnreachable) as err:
+        await up.open(raw, parsed)
+    await up.aclose()
+    assert "\u00e9" not in err.value.message
+
+
+async def test_the_status_wait_is_bounded_by_timeout_s(fake: FakeOpenAI) -> None:
+    import time
+
+    config = HttpUpstreamConfig(
+        name="local", base_url=f"http://127.0.0.1:{fake.port}", models=("m",), timeout_s=0.2
+    )
+    up = HttpUpstream(config)
+    raw, parsed = body_for("hang")
+    start = time.monotonic()
+    with pytest.raises(UpstreamUnreachable) as err:
+        await up.open(raw, parsed)
+    await up.aclose()
+    assert time.monotonic() - start < 1.5
+    assert err.value.message == "upstream 'local' unreachable (TimeoutError)"
+
+
+async def test_the_resolution_is_bounded_by_timeout_s(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    def slow(*args: Any, **kwargs: Any) -> list[Any]:
+        time.sleep(1.0)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    config = HttpUpstreamConfig(
+        name="local", base_url="http://localhost:9", models=("m",), timeout_s=0.2
+    )
+    up = HttpUpstream(config, transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+    raw, parsed = body_for("json")
+    start = time.monotonic()
+    with pytest.raises(UpstreamUnreachable) as err:
+        await up.open(raw, parsed)
+    await up.aclose()
+    assert time.monotonic() - start < 0.8
+    assert "TimeoutError" in err.value.message
+
+
+async def test_a_stream_longer_than_timeout_s_is_read_to_the_end(fake: FakeOpenAI) -> None:
+    config = HttpUpstreamConfig(
+        name="local", base_url=f"http://127.0.0.1:{fake.port}", models=("m",), timeout_s=0.2
+    )
+    up = HttpUpstream(config)
+    raw, parsed = body_for("longstream", stream=True)
+    reply = await up.open(raw, parsed)
+    chunks = await drain(reply)
+    await reply.aclose()
+    await up.aclose()
+    assert chunks == [b"data: x\n\n"] * 3
+
+
+async def test_a_stream_error_during_the_read_is_upstream_lost() -> None:
+    class Broken(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            yield b"a"
+            raise httpx.StreamClosed()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=Broken())
+
+    config = HttpUpstreamConfig(name="local", base_url="http://127.0.0.1:9", models=("m",))
+    up = HttpUpstream(config, transport=httpx.MockTransport(handler))
+    raw, parsed = body_for("json")
+    reply = await up.open(raw, parsed)
+    got: list[bytes] = []
+    with pytest.raises(UpstreamLost):
+        async for chunk in reply.chunks:
+            got.append(chunk)
+    await up.aclose()
+    assert got == [b"a"]
+
+
+@pytest.mark.parametrize(
+    ("addresses", "refused"),
+    [
+        (["::ffff:127.0.0.1"], False),
+        (["::ffff:8.8.8.8"], True),
+        (["::ffff:127.0.0.1", "8.8.8.8"], True),
+    ],
+)
+async def test_ipv4_mapped_addresses_are_judged_by_their_ipv4_part(
+    monkeypatch: pytest.MonkeyPatch, addresses: list[str], refused: bool
+) -> None:
+    def fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (a, port, 0, 0)) for a in addresses]
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    up = make(9, host="localhost", transport=httpx.MockTransport(handler))
+    raw, parsed = body_for("json")
+    if refused:
+        with pytest.raises(UpstreamUnreachable):
+            await up.open(raw, parsed)
+        assert calls == []
+    else:
+        reply = await up.open(raw, parsed)
+        await drain(reply)
+        await reply.aclose()
+        assert len(calls) == 1
+    await up.aclose()
+
+
+async def test_proxy_environment_variables_are_ignored(
+    fake: FakeOpenAI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.setenv(name, "http://203.0.113.9:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    up = make(fake.port)
+    raw, parsed = body_for("json")
+    reply = await up.open(raw, parsed)
+    assert b"".join(await drain(reply)) == b'{"ok": true}'
+    await reply.aclose()
+    await up.aclose()
+    assert len(fake.requests) == 1

@@ -88,7 +88,7 @@ def _fail(key: str, problem: str) -> ConfigError:
     return ConfigError(f"{key} {problem}", key=key)
 
 
-def _url_parts(value: str, key: str) -> SplitResult:
+def url_parts(value: str, key: str) -> SplitResult:
     """Split a URL; a malformed one (bad IPv6, bad port) or one with userinfo is a ConfigError."""
     try:
         parts = urlsplit(value)
@@ -117,7 +117,7 @@ def _loopback(parts: SplitResult) -> bool:
 
 def loopback_host(url: str) -> bool:
     try:
-        return _loopback(_url_parts(url, "url"))
+        return _loopback(url_parts(url, "url"))
     except ConfigError:
         return False
 
@@ -188,7 +188,7 @@ def _upstream(name: str, body: Any) -> CliUpstreamConfig | HttpUpstreamConfig:
     base_url = body.get("base_url")
     if not isinstance(base_url, str):
         raise _fail(f"{prefix}.base_url", "must be an http or https URL")
-    parts = _url_parts(base_url, f"{prefix}.base_url")
+    parts = url_parts(base_url, f"{prefix}.base_url")
     if parts.scheme not in ("http", "https"):
         raise _fail(f"{prefix}.base_url", "must be an http or https URL")
     if not _loopback(parts):
@@ -250,7 +250,7 @@ def parse(data: Mapping[str, Any], *, path: Path | None = None) -> Config:
     if hub is not None:
         if not isinstance(hub, str):
             raise _fail("hub", "must be a URL string")
-        parts = _url_parts(hub, "hub")
+        parts = url_parts(hub, "hub")
         secure = parts.scheme in ("https", "wss")
         local = parts.scheme in ("http", "ws") and _loopback(parts)
         if not parts.hostname or not (secure or local):

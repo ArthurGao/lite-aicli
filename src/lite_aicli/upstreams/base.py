@@ -20,6 +20,7 @@ class UpstreamReply:
 
     `chunks` raises `UpstreamLost` if the upstream breaks after the status. `aclose()` releases
     whatever backs the reply; it is idempotent and safe after the chunks ended or failed.
+    One task consumes `chunks` and closes the reply; the two are not safe from several tasks.
     """
 
     status: int

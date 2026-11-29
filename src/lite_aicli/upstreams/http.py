@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import ipaddress
 import os
 import socket
@@ -12,7 +13,7 @@ from typing import Any
 import httpx
 
 from lite_aicli.upstreams.base import UpstreamReply, reply_header_allowed
-from lite_aicli.upstreams.config import HttpUpstreamConfig, _url_parts
+from lite_aicli.upstreams.config import HttpUpstreamConfig, url_parts
 from lite_aicli.upstreams.errors import UpstreamLost, UpstreamUnreachable
 
 _PATH = "/v1/chat/completions"
@@ -23,6 +24,20 @@ def _is_loopback(address: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip.is_loopback
+
+
+class _NoCookies(http.cookiejar.CookieJar):
+    """A jar that keeps nothing: one upstream serves every caller, so no reply may plant state."""
+
+    def set_cookie(self, cookie: http.cookiejar.Cookie) -> None:
+        return None
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
+
+
+def _valid_key(key: str) -> bool:
+    return key.isascii() and key.isprintable()
 
 
 class HttpUpstream:
@@ -36,7 +51,7 @@ class HttpUpstream:
         self.features = config.features
         self.max_concurrency = config.max_concurrency
         self._config = config
-        parts = _url_parts(config.base_url, "base_url")
+        parts = url_parts(config.base_url, "base_url")
         self._scheme = parts.scheme
         self._host = parts.hostname or ""
         self._port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -48,6 +63,7 @@ class HttpUpstream:
             transport=transport,
             follow_redirects=False,
             trust_env=False,
+            cookies=_NoCookies(),
             timeout=httpx.Timeout(connect=timeout, read=None, write=timeout, pool=timeout),
         )
         self._client.headers.clear()  # nothing but what `open` sets goes out
@@ -80,6 +96,8 @@ class HttpUpstream:
             "Host": self._host_header,
             "Content-Type": "application/json",
             "Accept": "text/event-stream" if streaming else "application/json",
+            # The reply is passed on raw and `content-encoding` is not forwarded: ask for no coding.
+            "Accept-Encoding": "identity",
         }
         env = self._config.api_key_env
         if env is not None:
@@ -88,27 +106,33 @@ class HttpUpstream:
                 raise UpstreamUnreachable(
                     f"upstream {self.name!r} needs the environment variable {env}, which is not set"
                 )
+            if not _valid_key(key):
+                raise UpstreamUnreachable(
+                    f"upstream {self.name!r} refused: {env} holds an invalid value"
+                )
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
     async def open(self, body: bytes, parsed: Mapping[str, Any]) -> UpstreamReply:
         headers = self._headers(parsed)
-        address = await self._resolve()
-        literal = f"[{address}]" if ":" in address else address
-        url = f"{self._scheme}://{literal}:{self._port}{self._path}"
         # A literal address cannot match a certificate issued to a name: for https the original
         # host name is passed as the TLS server name (httpcore's `sni_hostname` extension, which
         # httpcore 1.0.9 uses as `server_hostname` for the handshake and the name check).
         extensions: dict[str, Any] = {}
         if self._scheme == "https":
             extensions["sni_hostname"] = self._host
-        request = self._client.build_request(
-            "POST", url, headers=headers, content=body, extensions=extensions
-        )
         try:
             async with asyncio.timeout(self._config.timeout_s):
+                address = await self._resolve()
+                literal = f"[{address}]" if ":" in address else address
+                url = f"{self._scheme}://{literal}:{self._port}{self._path}"
+                request = self._client.build_request(
+                    "POST", url, headers=headers, content=body, extensions=extensions
+                )
                 response = await self._client.send(request, stream=True)
-        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+        except UpstreamUnreachable:
+            raise
+        except Exception as exc:  # message names the type only: it may echo header values
             raise UpstreamUnreachable(
                 f"upstream {self.name!r} unreachable ({type(exc).__name__})"
             ) from exc
@@ -124,7 +148,7 @@ class HttpUpstream:
             async for chunk in response.aiter_raw():
                 if chunk:
                     yield chunk
-        except (httpx.HTTPError, OSError) as exc:
+        except (httpx.HTTPError, httpx.StreamError, OSError) as exc:
             await response.aclose()
             raise UpstreamLost(
                 f"upstream {self.name!r} lost mid-reply ({type(exc).__name__})"

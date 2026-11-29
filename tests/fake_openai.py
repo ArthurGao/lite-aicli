@@ -82,8 +82,22 @@ class FakeOpenAI:
             await asyncio.sleep(0.1)
             raise RuntimeError("fake upstream reset")
         elif mode == "redirect":
-            await start(302, [(b"location", b"/elsewhere"), json_type])
+            await start(
+                302, [(b"location", b"/elsewhere"), (b"set-cookie", b"r=1; Path=/"), json_type]
+            )
+            await chunk(b'{"moved": true}', False)
+        elif mode == "cookie":
+            await start(200, [json_type, (b"set-cookie", b"planted=1; Path=/")])
             await chunk(b"{}", False)
+        elif mode == "hang":
+            while (await receive())["type"] != "http.disconnect":
+                pass
+        elif mode == "longstream":
+            await start(200, [sse_type])
+            for _ in range(3):
+                await chunk(b"data: x\n\n")
+                await asyncio.sleep(0.3)
+            await chunk(b"", False)
         elif mode == "binary":
             await start(200, [(b"content-type", b"application/octet-stream")])
             await chunk(b"\xff\xfe\x00\x80", False)
