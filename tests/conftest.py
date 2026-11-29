@@ -8,7 +8,16 @@ from typing import Any
 
 import pytest
 
+from tests.fakes import RecordingTransport
+
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_transport_log() -> Iterator[None]:
+    RecordingTransport.made.clear()
+    yield
+    RecordingTransport.made.clear()
 
 
 @pytest.fixture(autouse=True, scope="session")

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Any
 
-from lite_aicli.drivers.wire import ChatRequest, ToolCall, Turn
+from lite_aicli.drivers.wire import ChatRequest, ToolCall, Turn, compact_json
 
 REPLY_INSTRUCTION = "Reply to the final user turn. Output only the reply."
 TOOL_INSTRUCTION = (
@@ -60,7 +60,7 @@ def _assistant_body(turn: Turn) -> str:
 
 
 def _tool_call(call: ToolCall) -> str:
-    args = json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":"))
+    args = compact_json(call.arguments)
     head = f'id="{html.escape(call.id)}" name="{html.escape(call.name)}"'
     return f"<tool_call {head}>{_escape(args)}</tool_call>"
 

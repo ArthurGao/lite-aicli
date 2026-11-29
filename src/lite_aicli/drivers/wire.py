@@ -245,10 +245,15 @@ def ignored_params(body: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
+def compact_json(value: Any) -> str:
+    """JSON without spaces and without ASCII escaping: the one encoding used for tool arguments."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def tool_calls_wire(calls: Sequence[ToolCall], *, indexed: bool) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for i, c in enumerate(calls):
-        arguments = json.dumps(c.arguments, ensure_ascii=False, separators=(",", ":"))
+        arguments = compact_json(c.arguments)
         item: dict[str, Any] = {
             "id": c.id,
             "type": "function",
@@ -270,7 +275,10 @@ def completion(
     finish_reason: str,
     usage: Mapping[str, int],
 ) -> dict[str, Any]:
-    message: dict[str, Any] = {"role": "assistant", "content": text or None if tool_calls else text}
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": (text or None) if tool_calls else text,
+    }
     if tool_calls:
         message["tool_calls"] = tool_calls_wire(tool_calls, indexed=False)
     return {

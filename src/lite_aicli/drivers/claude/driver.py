@@ -6,19 +6,19 @@ parse -> prompt -> one SDK run -> reply. Written calls (a model that writes the 
 """
 
 import contextlib
-import json
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
 from lite_aicli.drivers.claude.prompt import to_sdk_prompt, written_calls
-from lite_aicli.drivers.claude.runner import TOOL_PREFIX, ClaudeRunner, RunResult, TextDelta
+from lite_aicli.drivers.claude.runner import ClaudeRunner, RunResult, TextDelta, host_tool_name
 from lite_aicli.drivers.wire import (
     ChatRequest,
     ToolCall,
     ToolSpec,
     chunk,
+    compact_json,
     completion,
     ignored_params,
     parse_request,
@@ -56,14 +56,14 @@ def read_back_written_calls(
     """(content, calls) when `text` writes calls to offered tools only, else (text, ())."""
     names = {t.name for t in offered}
     written = written_calls(text)
+    if not written:
+        return text, ()
     calls: list[ToolCall] = []
     for call in written:
-        name = call.name.removeprefix(TOOL_PREFIX)
-        if name not in names or call.args is None:
+        name = host_tool_name(call.name, names)
+        if name is None or call.args is None:
             return text, ()  # one bad tag keeps the whole reply as text
         calls.append(ToolCall(f"call_{new_id()}", name, call.args))
-    if not calls:
-        return text, ()
     return text[: written[0].start].strip(), tuple(calls)
 
 
@@ -104,7 +104,7 @@ class ClaudeDriver:
     def _reply(self, parsed: ChatRequest, run: RunResult) -> tuple[str, tuple[ToolCall, ...], str]:
         """(content, calls, finish reason) of a finished run; shared by complete and stream."""
         if run.structured is not None:
-            text = json.dumps(run.structured, ensure_ascii=False, separators=(",", ":"))
+            text = compact_json(run.structured)
         else:
             text = run.text
         calls = run.tool_calls

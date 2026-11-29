@@ -95,6 +95,10 @@ class RecordingTransport(ScrubbedEnvTransport):
         RecordingTransport.made.append(self)
 
 
+def tool_use(id_: str, city: str, name: str = "mcp__client__get_weather") -> ToolUseBlock:
+    return ToolUseBlock(id=id_, name=name, input={"city": city})
+
+
 def init_message(api_key_source: str) -> SystemMessage:
     return SystemMessage(subtype="init", data={"apiKeySource": api_key_source})
 

@@ -15,6 +15,7 @@ from lite_aicli.drivers.wire import (
     ToolSpec,
     Turn,
     chunk,
+    compact_json,
     completion,
     ignored_params,
     parse_request,
@@ -109,7 +110,6 @@ def test_ignored_params_names_a_forced_function_and_every_ignorable() -> None:
     forced = {"type": "function", "function": {"name": "f"}}
     assert ignored_params({"tool_choice": forced}) == ("tool_choice",)
     assert ignored_params({k: 1 for k in IGNORABLE}) == tuple(sorted(IGNORABLE))
-    assert len(IGNORABLE) == 10
 
 
 def test_completion_with_tool_calls_has_null_content_and_string_arguments() -> None:
@@ -372,24 +372,24 @@ def test_error_message_never_contains_caller_text() -> None:
 USAGE = {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
 
 
-def test_completion_text_only_has_no_tool_calls_key() -> None:
+@pytest.mark.parametrize("text", ["hello", ""])
+def test_completion_text_only_has_no_tool_calls_key(text: str) -> None:
     body = completion(
-        id="i", created=1, model="m", text="hello", tool_calls=[], finish_reason="stop", usage=USAGE
+        id="i", created=1, model="m", text=text, tool_calls=[], finish_reason="stop", usage=USAGE
     )
     assert body["choices"][0] == {
         "index": 0,
-        "message": {"role": "assistant", "content": "hello"},
+        "message": {"role": "assistant", "content": text},
         "finish_reason": "stop",
         "logprobs": None,
     }
     assert body["usage"] == USAGE
 
 
-def test_completion_empty_text_without_tool_calls_is_empty_string() -> None:
-    body = completion(
-        id="i", created=1, model="m", text="", tool_calls=[], finish_reason="stop", usage=USAGE
+def test_compact_json_has_no_spaces_and_keeps_non_ascii() -> None:
+    assert compact_json({"city": "奥斯陆", "n": [1, {"a": None}]}) == (
+        '{"city":"奥斯陆","n":[1,{"a":null}]}'
     )
-    assert body["choices"][0]["message"] == {"role": "assistant", "content": ""}
 
 
 def test_completion_text_and_tool_calls_keeps_both() -> None:

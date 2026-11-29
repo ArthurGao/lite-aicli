@@ -26,7 +26,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -53,7 +53,7 @@ from claude_agent_sdk import query as sdk_query
 
 # verified: claude-agent-sdk 0.2.174 (private module; SubprocessCLITransport(prompt, options))
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
-from claude_agent_sdk.types import HookContext, HookInput, McpServerConfig, SyncHookJSONOutput
+from claude_agent_sdk.types import HookContext, HookInput, SyncHookJSONOutput
 
 from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude.prompt import SdkPrompt
@@ -74,6 +74,13 @@ STRUCTURED_OUTPUT_TOOL = "StructuredOutput"  # the CLI's own tool for output_for
 STRUCTURED_RETRIES = 2  # extra turns for a structured answer off its schema
 _LABEL = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # a CLI subtype / reason, never free text
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")  # what a tool name looks like
+
+
+def host_tool_name(raw: str, offered: Collection[str]) -> str | None:
+    """The host's name for a tool the model called (prefixed or bare), or None if not offered."""
+    name = raw.removeprefix(TOOL_PREFIX)
+    return name if name in offered else None
+
 
 QueryFn = Callable[..., AsyncIterator[Message]]
 TransportFactory = Callable[[str, ClaudeAgentOptions], Transport]
@@ -211,11 +218,7 @@ class ClaudeRunner:
             ) from None
         except ClaudeSDKError as exc:
             if isinstance(exc, ResultError) and exc.api_error_status == 429:
-                raise DriverError(
-                    429,
-                    "liteaicli_upstream_quota",
-                    "Claude subscription refused the call: HTTP 429",
-                ) from None
+                raise _quota("HTTP 429") from None
             # from None: the SDK's own text can quote the prompt or the CLI's output.
             raise _upstream(f"claude-agent-sdk failed: {_why(exc)}") from None
 
@@ -228,9 +231,6 @@ def _sdk_options(
     partial: bool,
     cwd: str,
 ) -> ClaudeAgentOptions:
-    client: dict[str, McpServerConfig] = {
-        CLIENT_SERVER: create_sdk_mcp_server(CLIENT_SERVER, tools=[_offered(t) for t in tools])
-    }
     return ClaudeAgentOptions(
         tools=[],  # never a built-in tool
         allowed_tools=[f"{TOOL_PREFIX}{t.name}" for t in tools],
@@ -244,7 +244,15 @@ def _sdk_options(
         setting_sources=[],
         skills=[],
         plugins=[],
-        mcp_servers=client if tools else {},
+        mcp_servers=(
+            {
+                CLIENT_SERVER: create_sdk_mcp_server(
+                    CLIENT_SERVER, tools=[_offered(t) for t in tools]
+                )
+            }
+            if tools
+            else {}
+        ),
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[_defer])]} if tools else None,
         strict_mcp_config=True,
         verbatim_prompts=True,
@@ -336,8 +344,8 @@ def _client_call(block: ToolUseBlock, offered: set[str]) -> ToolCall:
     # The transcript names earlier calls by their host names, so the model may call a tool
     # unprefixed (llm-gateway, seen 2026-10-31); a bare name counts when it is one of this
     # request's tools, anything else is refused.
-    name = block.name.removeprefix(TOOL_PREFIX)
-    if name not in offered:
+    name = host_tool_name(block.name, offered)
+    if name is None:
         # the name is the model's own text and this message may be logged: quote only a plain name
         shown = repr(block.name) if _TOOL_NAME.match(block.name) else "an unknown tool"
         raise _upstream(f"the model called {shown}, which is not one of the host's tools")
@@ -356,9 +364,7 @@ def _check_key_source(source: object) -> None:
 
 def _assistant_error(kind: str) -> DriverError:
     if kind in ("rate_limit", "billing_error"):
-        return DriverError(
-            429, "liteaicli_upstream_quota", f"Claude subscription refused the call: {kind}"
-        )
+        return _quota(kind)
     if kind == "authentication_failed":
         return DriverError(
             502,
@@ -370,11 +376,15 @@ def _assistant_error(kind: str) -> DriverError:
 
 def _result_error(result: ResultMessage) -> DriverError:
     if result.api_error_status == 429:
-        return DriverError(
-            429, "liteaicli_upstream_quota", "Claude subscription refused the call: HTTP 429"
-        )
+        return _quota("HTTP 429")
     detail = _describe(result.subtype, None, result.api_error_status)
     return _upstream(f"claude-agent-sdk call failed: {detail}")
+
+
+def _quota(detail: str) -> DriverError:
+    return DriverError(
+        429, "liteaicli_upstream_quota", f"Claude subscription refused the call: {detail}"
+    )
 
 
 def _upstream(message: str) -> DriverError:

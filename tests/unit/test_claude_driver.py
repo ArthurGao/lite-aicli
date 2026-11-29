@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from claude_agent_sdk import TextBlock, ToolUseBlock
+from claude_agent_sdk import TextBlock
 
 from lite_aicli.drivers.base import Driver, DriverError
 from lite_aicli.drivers.claude.driver import FINISH_REASONS, ClaudeDriver, openai_usage
@@ -19,6 +18,7 @@ from tests.fakes import (
     init_message,
     result,
     stream_text,
+    tool_use,
 )
 
 INIT = init_message("none")
@@ -31,13 +31,6 @@ WEATHER_TOOL = {
     },
 }
 SCHEMA = {"type": "object", "properties": {"title": {"type": "string"}, "n": {"type": "integer"}}}
-
-
-@pytest.fixture(autouse=True)
-def _fresh_transport_log() -> Iterator[None]:
-    RecordingTransport.made.clear()
-    yield
-    RecordingTransport.made.clear()
 
 
 def make(fq: FakeQuery) -> ClaudeDriver:
@@ -85,7 +78,7 @@ async def test_plain_reply_is_an_exact_chat_completion() -> None:
 
 
 async def test_a_tool_call_is_handed_back() -> None:
-    call = ToolUseBlock(id="t1", name="mcp__client__get_weather", input={"city": "NYC"})
+    call = tool_use("t1", "NYC")
     fq = FakeQuery([INIT, assistant(call), result(stop_reason="tool_deferred")])
 
     body = await make(fq).complete(request(tools=[WEATHER_TOOL]))
@@ -150,23 +143,24 @@ async def test_markup_copied_with_an_id_and_html_escaping_is_read_too() -> None:
     ]
 
 
-async def test_written_markup_for_an_unoffered_tool_stays_text() -> None:
-    text = 'Example: <tool_call name="delete_everything">{}</tool_call>'
+@pytest.mark.parametrize(
+    ("text", "extra"),
+    [
+        # an unoffered tool
+        ('Example: <tool_call name="delete_everything">{}</tool_call>', {"tools": [WEATHER_TOOL]}),
+        # no tools offered at all
+        ('<tool_call name="get_weather">{"city":"NYC"}</tool_call>', {}),
+    ],
+)
+async def test_written_markup_that_is_not_an_offered_call_stays_text(
+    text: str, extra: dict[str, Any]
+) -> None:
     fq = FakeQuery([INIT, assistant(TextBlock(text)), result()])
 
-    body = await make(fq).complete(request(tools=[WEATHER_TOOL]))
+    body = await make(fq).complete(request(**extra))
 
     assert message_of(body) == {"role": "assistant", "content": text}
     assert body["choices"][0]["finish_reason"] == "stop"
-
-
-async def test_written_markup_is_text_when_no_tools_were_offered() -> None:
-    text = '<tool_call name="get_weather">{"city":"NYC"}</tool_call>'
-    fq = FakeQuery([INIT, assistant(TextBlock(text)), result()])
-
-    body = await make(fq).complete(request())
-
-    assert message_of(body) == {"role": "assistant", "content": text}
 
 
 async def test_an_empty_reply_is_empty_content_and_stop() -> None:
@@ -291,7 +285,7 @@ async def test_text_without_deltas_is_sent_once() -> None:
 
 
 async def test_stream_with_tools_is_buffered_and_carries_indexed_tool_calls() -> None:
-    call = ToolUseBlock(id="t1", name="mcp__client__get_weather", input={"city": "NYC"})
+    call = tool_use("t1", "NYC")
     fq = FakeQuery([INIT, assistant(call), result(stop_reason="tool_deferred", usage=STREAM_USAGE)])
 
     chunks = await collect(
@@ -411,16 +405,16 @@ async def test_cancelling_the_consumer_closes_the_sdk_generator() -> None:
     fq = FakeQuery([INIT, stream_text("He")], hang=True)
     driver = make(fq)
     got: list[dict[str, Any]] = []
+    received = asyncio.Event()
 
     async def consume() -> None:
         async for c in driver.stream(request(stream=True)):
             got.append(c)
+            if len(got) == 2:
+                received.set()
 
     task = asyncio.create_task(consume())
-    for _ in range(200):
-        if len(got) == 2:
-            break
-        await asyncio.sleep(0.005)
+    await asyncio.wait_for(received.wait(), 1)
     assert deltas(got) == [{"role": "assistant", "content": ""}, {"content": "He"}]
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

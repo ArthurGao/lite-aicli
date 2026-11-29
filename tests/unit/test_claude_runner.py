@@ -10,7 +10,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,7 +27,6 @@ from claude_agent_sdk import (
     SdkMcpTool,
     StreamEvent,
     TextBlock,
-    ToolUseBlock,
 )
 
 from lite_aicli.drivers.base import DriverError
@@ -43,6 +42,7 @@ from lite_aicli.drivers.claude.runner import (
     RunResult,
     ScrubbedEnvTransport,
     TextDelta,
+    host_tool_name,
 )
 from lite_aicli.drivers.wire import ToolCall, ToolSpec
 from tests.fakes import (
@@ -52,6 +52,7 @@ from tests.fakes import (
     init_message,
     result,
     stream_text,
+    tool_use,
 )
 
 PROMPT = SdkPrompt("S", "P")
@@ -65,19 +66,8 @@ WEATHER = ToolSpec(
 )
 
 
-@pytest.fixture(autouse=True)
-def _fresh_transport_log() -> Iterator[None]:
-    RecordingTransport.made.clear()
-    yield
-    RecordingTransport.made.clear()
-
-
 def make(fq: FakeQuery, **options: Any) -> ClaudeRunner:
     return ClaudeRunner(RunnerOptions(**options), query=fq, transport_factory=RecordingTransport)
-
-
-def tool_use(id_: str, city: str, name: str = "mcp__client__get_weather") -> ToolUseBlock:
-    return ToolUseBlock(id=id_, name=name, input={"city": city})
 
 
 async def collect(gen: AsyncGenerator[TextDelta | RunResult, None]) -> list[TextDelta | RunResult]:
@@ -502,6 +492,20 @@ async def test_a_bare_offered_name_is_accepted_and_an_unknown_name_is_502() -> N
         assert fq.closed
 
 
+@pytest.mark.parametrize(
+    ("raw", "offered", "expected"),
+    [
+        ("mcp__client__get_weather", {"get_weather"}, "get_weather"),  # prefixed, offered
+        ("get_weather", {"get_weather"}, "get_weather"),  # bare, offered
+        ("mcp__client__other", {"get_weather"}, None),  # prefixed, not offered
+        ("other", {"get_weather"}, None),  # bare, not offered
+        ("mcp__other__get_weather", {"get_weather"}, None),  # another server's prefix
+    ],
+)
+def test_host_tool_name(raw: str, offered: set[str], expected: str | None) -> None:
+    assert host_tool_name(raw, offered) == expected
+
+
 async def test_a_tool_call_without_offered_tools_is_502() -> None:
     fq = FakeQuery([INIT, assistant(tool_use("t1", "x", name="get_weather")), result()])
 
@@ -663,26 +667,16 @@ async def test_closing_the_stream_early_closes_the_generator_and_frees_the_slot(
         assert (await shared.run(PROMPT, "m")).text == "ok"
 
 
-async def test_concurrency_is_bounded() -> None:
+@pytest.mark.parametrize(("limit", "launched"), [(1, 2), (2, 3)])
+async def test_concurrency_is_bounded_by_the_limit(limit: int, launched: int) -> None:
     fq = FakeQuery([INIT, assistant(TextBlock("x")), result()], delay=0.02)
-    shared = make(fq, max_concurrency=1)
+    shared = make(fq, max_concurrency=limit)
 
     async with anyio.create_task_group() as group:
-        for _ in range(2):
+        for _ in range(launched):
             group.start_soon(shared.run, PROMPT, "m")
 
-    assert (len(fq.calls), fq.peak) == (2, 1)
-
-
-async def test_concurrency_allows_up_to_the_limit() -> None:
-    fq = FakeQuery([INIT, assistant(TextBlock("x")), result()], delay=0.02)
-    shared = make(fq, max_concurrency=2)
-
-    async with anyio.create_task_group() as group:
-        for _ in range(3):
-            group.start_soon(shared.run, PROMPT, "m")
-
-    assert (len(fq.calls), fq.peak) == (3, 2)
+    assert (len(fq.calls), fq.peak) == (launched, limit)
 
 
 # --- error mapping -----------------------------------------------------------------------------
@@ -782,13 +776,10 @@ async def test_an_assistant_error_that_is_not_a_label_is_not_quoted() -> None:
 
 
 async def test_sdk_errors_become_upstream_errors() -> None:
-    class Broken(FakeQuery):
-        async def __call__(self, **kwargs: Any) -> AsyncGenerator[Message, None]:
-            raise CLIConnectionError("spawn failed: secret prompt words")
-            yield INIT  # pragma: no cover
+    fq = FakeQuery([], raises=CLIConnectionError("spawn failed: secret prompt words"))
 
     with pytest.raises(DriverError) as info:
-        await make(Broken([])).run(PROMPT, "m")
+        await make(fq).run(PROMPT, "m")
 
     assert (info.value.status, info.value.type, info.value.message) == (
         502,
@@ -803,13 +794,10 @@ async def test_a_result_error_says_why_without_the_prompt() -> None:
         "api_error_status": 529, "result": "API Error: secret prompt words", "errors": ["secret"],
     }  # fmt: skip
 
-    class Failed(FakeQuery):
-        async def __call__(self, **kwargs: Any) -> AsyncGenerator[Message, None]:
-            raise ResultError("failed: secret", data=data, exit_code=1)
-            yield INIT  # pragma: no cover
+    fq = FakeQuery([], raises=ResultError("failed: secret", data=data, exit_code=1))
 
     with pytest.raises(DriverError) as info:
-        await make(Failed([])).run(PROMPT, "m")
+        await make(fq).run(PROMPT, "m")
 
     assert info.value.message == (
         "claude-agent-sdk failed: ResultError (error_during_execution, api_error (HTTP 529))"
@@ -837,13 +825,10 @@ async def test_a_result_error_with_status_429_is_a_quota_error() -> None:
 async def test_a_result_field_that_is_not_a_label_is_not_logged() -> None:
     data = {"subtype": "error: the user wrote secret words", "terminal_reason": "max_turns"}
 
-    class Failed(FakeQuery):
-        async def __call__(self, **kwargs: Any) -> AsyncGenerator[Message, None]:
-            raise ResultError("failed", data=data, exit_code=1)
-            yield INIT  # pragma: no cover
+    fq = FakeQuery([], raises=ResultError("failed", data=data, exit_code=1))
 
     with pytest.raises(DriverError) as info:
-        await make(Failed([])).run(PROMPT, "m")
+        await make(fq).run(PROMPT, "m")
 
     assert str(info.value) == "claude-agent-sdk failed: ResultError (other, max_turns)"
 
