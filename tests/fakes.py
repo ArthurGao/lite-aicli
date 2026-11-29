@@ -99,8 +99,10 @@ def tool_use(id_: str, city: str, name: str = "mcp__client__get_weather") -> Too
     return ToolUseBlock(id=id_, name=name, input={"city": city})
 
 
-def init_message(api_key_source: str) -> SystemMessage:
-    return SystemMessage(subtype="init", data={"apiKeySource": api_key_source})
+def init_message(api_key_source: str | None = "none") -> SystemMessage:
+    """The CLI's first message; `None` leaves the apiKeySource field out."""
+    data = {} if api_key_source is None else {"apiKeySource": api_key_source}
+    return SystemMessage(subtype="init", data=data)
 
 
 def assistant(*blocks: ContentBlock, error: Any = None) -> AssistantMessage:

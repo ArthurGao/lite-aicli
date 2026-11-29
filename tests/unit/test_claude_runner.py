@@ -26,6 +26,7 @@ from claude_agent_sdk import (
     ResultError,
     SdkMcpTool,
     StreamEvent,
+    SystemMessage,
     TextBlock,
 )
 
@@ -33,9 +34,9 @@ from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude import runner as runner_module
 from lite_aicli.drivers.claude.prompt import SdkPrompt
 from lite_aicli.drivers.claude.runner import (
-    API_BILLED_KEY_SOURCES,
     SCRUBBED_ENV,
     STRUCTURED_RETRIES,
+    SUBSCRIPTION_KEY_SOURCES,
     TOOL_PREFIX,
     ClaudeRunner,
     RunnerOptions,
@@ -76,7 +77,7 @@ async def collect(gen: AsyncGenerator[TextDelta | RunResult, None]) -> list[Text
 
 def test_the_published_constants() -> None:
     assert SCRUBBED_ENV == ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
-    assert frozenset({"ANTHROPIC_API_KEY", "apiKeyHelper"}) == API_BILLED_KEY_SOURCES
+    assert frozenset({"none"}) == SUBSCRIPTION_KEY_SOURCES
     assert (TOOL_PREFIX, STRUCTURED_RETRIES) == ("mcp__client__", 2)
     assert RunnerOptions() == RunnerOptions(max_concurrency=2, timeout_s=300.0)
 
@@ -530,29 +531,105 @@ async def test_error_messages_never_quote_model_text() -> None:
 # --- billing lock ------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("source", sorted(API_BILLED_KEY_SOURCES))
-async def test_an_api_billed_key_source_stops_before_any_text(source: str) -> None:
-    fq = FakeQuery(
-        [init_message(source), stream_text("leak"), assistant(TextBlock("leak")), result()]
-    )
-    seen: list[TextDelta | RunResult] = []
+# Only "none" (no API key in use: a claude.ai sign-in) passes; every other value, known or not,
+# stops the run before anything is passed on (verified: bundled CLI 2.1.310 documents
+# ANTHROPIC_API_KEY, apiKeyHelper, "/login managed key" and "none").
+LEAKY: list[Message] = [stream_text("leak"), assistant(TextBlock("leak")), result(text="leak")]
 
+
+async def _refused(messages: list[Message]) -> tuple[DriverError, list[Any], FakeQuery]:
+    fq = FakeQuery(messages)
+    seen: list[TextDelta | RunResult] = []
     with pytest.raises(DriverError) as info:
         async for item in make(fq).events(PROMPT, "m", partial=True):
             seen.append(item)
+    return info.value, seen, fq
+
+
+@pytest.mark.parametrize("source", ["ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key"])
+async def test_a_known_api_key_source_stops_before_any_text(source: str) -> None:
+    error, seen, fq = await _refused([init_message(source), *LEAKY])
 
     assert seen == []
-    assert (info.value.status, info.value.type) == (502, "liteaicli_api_billing")
-    assert source in info.value.message
-    assert "leak" not in info.value.message
+    assert (error.status, error.type) == (502, "liteaicli_api_billing")
+    assert error.message == (
+        f"Claude CLI would authenticate with {source} and bill the API, not the subscription; "
+        "aborted. Remove that credential from the CLI's environment or settings."
+    )
+    assert "leak" not in error.message
+    assert fq.closed
+    assert not os.path.exists(str(fq.options.cwd))
+
+
+@pytest.mark.parametrize("source", ["claude.ai", "SECRET-new-source", "", "None"])
+async def test_an_unrecognised_key_source_stops_without_being_echoed(source: str) -> None:
+    error, seen, fq = await _refused([init_message(source), *LEAKY])
+
+    assert seen == []
+    assert (error.status, error.type) == (502, "liteaicli_api_billing")
+    assert error.message == (
+        "Claude CLI would authenticate with an unrecognised credential source, not the "
+        "subscription; aborted."
+    )
     assert fq.closed
 
 
-@pytest.mark.parametrize("source", ["none", "/login managed key", "claude.ai"])
-async def test_a_subscription_key_source_is_accepted(source: str) -> None:
-    fq = FakeQuery([init_message(source), assistant(TextBlock("ok")), result()])
+async def test_a_key_source_that_is_not_a_string_is_unrecognised() -> None:
+    error, seen, _ = await _refused(
+        [SystemMessage(subtype="init", data={"apiKeySource": ["none"]}), *LEAKY]
+    )
 
-    assert (await make(fq).run(PROMPT, "m")).text == "ok"
+    assert (seen, error.type) == ([], "liteaicli_api_billing")
+    assert "unrecognised credential source" in error.message
+
+
+NOT_CONFIRMED = "Claude CLI did not report its sign-in; could not confirm the subscription sign-in"
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        LEAKY,  # no init message at all
+        [stream_text("leak"), INIT, assistant(TextBlock("x")), result()],
+        [assistant(TextBlock("leak")), INIT, result()],
+        [result(text="leak"), INIT],
+        [init_message(None), *LEAKY],  # init without the field
+        [SystemMessage(subtype="other", data={"apiKeySource": "none"}), *LEAKY],
+    ],
+    ids=["no-init", "delta-first", "assistant-first", "result-first", "no-field", "not-init"],
+)
+async def test_anything_before_a_confirmed_sign_in_is_refused(messages: list[Message]) -> None:
+    error, seen, fq = await _refused(messages)
+
+    assert seen == []
+    assert (error.status, error.type, error.message) == (
+        502,
+        "liteaicli_api_billing",
+        NOT_CONFIRMED,
+    )
+    assert fq.closed
+    assert not os.path.exists(str(fq.options.cwd))
+
+
+async def test_the_subscription_key_source_runs() -> None:
+    fq = FakeQuery([init_message("none"), stream_text("o"), assistant(TextBlock("ok")), result()])
+
+    items = await collect(make(fq).events(PROMPT, "m", partial=True))
+
+    assert items == [
+        TextDelta("o"),
+        RunResult(text="ok", structured=None, usage=USAGE, stop_reason="end_turn"),
+    ]
+
+
+async def test_a_rejected_rate_limit_before_init_is_still_a_quota_error() -> None:
+    # Nothing is passed on, so it needs no sign-in to be reported.
+    fq = FakeQuery([REJECTED, INIT, assistant(TextBlock("x")), result()])
+
+    with pytest.raises(DriverError) as info:
+        await make(fq).run(PROMPT, "m")
+
+    assert info.value.status == 429
 
 
 # --- streaming ---------------------------------------------------------------------------------

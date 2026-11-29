@@ -12,8 +12,9 @@ CLI 2.1.310):
   setting_sources=[] (no user / project / local settings, so no CLAUDE.md, hooks or configured
   MCP servers), skills=[], plugins=[], only our own MCP server + strict_mcp_config,
   verbatim_prompts (no @file or slash commands), and a fresh empty cwd per call.
-- SystemMessage(init).data["apiKeySource"] says how the CLI authenticated; a call that would be
-  billed to an API key is stopped before any text is passed on.
+- SystemMessage(init).data["apiKeySource"] says how the CLI authenticated; only "none" (no API
+  key in use: the subscription sign-in) lets the run go on, and nothing (a text delta, an
+  assistant message, a result) is passed on or accepted before that init message was read.
 - Host tools are offered as in-process SDK MCP tools (server "client", seen by the model as
   `mcp__client__<name>`); a PreToolUse hook answers "defer" for every call, so the run stops
   with stop_reason "tool_deferred" and nothing is executed (their handler raises). All tool_use
@@ -66,8 +67,14 @@ from lite_aicli.drivers.wire import ToolCall, ToolSpec
 # CLAUDE_CODE_OAUTH_TOKEN is a subscription sign-in and stays.
 SCRUBBED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
 SCRUBBED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
-# apiKeySource values (SystemMessage init) meaning the CLI is about to bill an API key.
-API_BILLED_KEY_SOURCES = frozenset({"ANTHROPIC_API_KEY", "apiKeyHelper"})
+# apiKeySource values (SystemMessage init) under which a run may go on: an allowlist, so a value
+# the CLI adds later is refused. "none" means no API key is in use (a claude.ai sign-in); the
+# bundled CLI 2.1.310 also reports ANTHROPIC_API_KEY, apiKeyHelper and "/login managed key" (a
+# Console API key stored by /login), each billed to the API.
+SUBSCRIPTION_KEY_SOURCES = frozenset({"none"})
+# The sources an error message may name; any other value is the CLI's text and is not echoed.
+_KNOWN_API_KEY_SOURCES = frozenset({"ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key"})
+_NOT_CONFIRMED = "Claude CLI did not report its sign-in; could not confirm the subscription sign-in"
 CLIENT_SERVER = "client"  # the in-process MCP server carrying the host's tools
 TOOL_PREFIX = f"mcp__{CLIENT_SERVER}__"  # how the model sees a host tool's name
 STRUCTURED_OUTPUT_TOOL = "StructuredOutput"  # the CLI's own tool for output_format
@@ -272,11 +279,19 @@ class _Reader:
         self._texts: list[str] = []
         self._calls: list[ToolCall] = []
         self._final: ResultMessage | None = None
+        self._signed_in = False  # set once the init message reported the subscription
 
     def read(self, message: Message) -> TextDelta | None:
         if isinstance(message, SystemMessage) and message.subtype == "init":
             _check_key_source(message.data.get("apiKeySource"))
-        elif isinstance(message, StreamEvent):
+            self._signed_in = True
+            return None
+        if isinstance(message, (StreamEvent, AssistantMessage, ResultMessage)) and not (
+            self._signed_in
+        ):
+            # The billing lock is passed before anything is yielded or accepted.
+            raise _billing(_NOT_CONFIRMED)
+        if isinstance(message, StreamEvent):
             return _text_delta(message.event)
         elif isinstance(message, AssistantMessage):
             if message.error is not None:
@@ -353,13 +368,25 @@ def _client_call(block: ToolUseBlock, offered: set[str]) -> ToolCall:
 
 
 def _check_key_source(source: object) -> None:
-    if source in API_BILLED_KEY_SOURCES:
-        raise DriverError(
-            502,
-            "liteaicli_api_billing",
+    if source is None:
+        raise _billing(_NOT_CONFIRMED)
+    if not isinstance(source, str):  # a list or object is not a source (and is unhashable)
+        source = ""
+    if source in SUBSCRIPTION_KEY_SOURCES:
+        return
+    if source in _KNOWN_API_KEY_SOURCES:
+        raise _billing(
             f"Claude CLI would authenticate with {source} and bill the API, not the subscription; "
-            "aborted. Remove that credential from the CLI's environment or settings.",
+            "aborted. Remove that credential from the CLI's environment or settings."
         )
+    raise _billing(
+        "Claude CLI would authenticate with an unrecognised credential source, not the "
+        "subscription; aborted."
+    )
+
+
+def _billing(message: str) -> DriverError:
+    return DriverError(502, "liteaicli_api_billing", message)
 
 
 def _assistant_error(kind: str) -> DriverError:
