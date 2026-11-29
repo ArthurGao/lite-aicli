@@ -6,7 +6,10 @@ neither), plus the streaming generator. The SDK is faked (tests/fakes.py); no pr
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -275,6 +278,26 @@ def test_the_command_unsets_the_three_variables() -> None:
     assert cmd[cmd.index("--tools") : cmd.index("--tools") + 2] == ["--tools", ""]
     assert cmd[cmd.index("--max-turns") : cmd.index("--max-turns") + 2] == ["--max-turns", "1"]
     assert "--setting-sources=" in cmd
+
+
+def test_the_env_prefix_really_drops_the_variables() -> None:
+    # The production prefix (everything before the CLI path) in front of a harmless command that
+    # prints its environment: the CLI would get exactly that environment. POSIX only (design
+    # §5.4): without /usr/bin/env this fails, it is not skipped.
+    cli = "/fake/claude"
+    cmd = ScrubbedEnvTransport("p", ClaudeAgentOptions(cli_path=cli))._build_command()
+    prefix = cmd[: cmd.index(cli)]
+    printer = [sys.executable, "-c", "import os, json; print(json.dumps(dict(os.environ)))"]
+    billing = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")  # design §5.4
+    env = os.environ | {name: "should-not-leak" for name in billing}
+    env["LITEAICLI_TEST_MARKER"] = "kept"
+
+    out = subprocess.run([*prefix, *printer], env=env, capture_output=True, text=True, check=True)
+
+    child = json.loads(out.stdout)
+    assert [name for name in billing if name in child] == []
+    assert "should-not-leak" not in out.stdout
+    assert child["LITEAICLI_TEST_MARKER"] == "kept"
 
 
 async def test_the_transport_skips_the_unscrubbed_version_probe(
