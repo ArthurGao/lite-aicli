@@ -1007,3 +1007,76 @@ async def test_cli_upstream_reporting_zero_counts_zero(tmp_path: Path) -> None:
     assert b'"total_tokens":0' in b"".join(await drain(reply))
     await layer.aclose()
     assert UsageStore(tmp_path / "s", Clock(at(29))).today().tokens == 0
+
+
+# --- fix round 2: every string counts except framing keys ----------------------------------------
+
+_TEXT = "t" * 1000
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"index": 0, "delta": {"content": [{"type": "text", "text": _TEXT}]}},
+        {"index": 0, "delta": {"reasoning": _TEXT}},
+        {"index": 0, "delta": {"refusal": _TEXT}},
+        {"index": 0, "text": _TEXT},
+        {"index": 0, "delta": {"function_call": {"name": "f", "arguments": _TEXT}}},
+        {"index": 0, "delta": {}, "padding_nobody_knows": _TEXT},
+    ],
+    ids=["content-parts", "reasoning", "refusal", "legacy-text", "function_call", "unknown-key"],
+)
+async def test_any_text_in_a_delta_counts_toward_the_cap(
+    tmp_path: Path, choice: dict[str, Any]
+) -> None:
+    line = b"data: " + json.dumps({"id": "c", "choices": [choice]}).encode() + b"\n\n"
+    env = Env(tmp_path, config(limits={"daily_tokens": 5000}))
+    feed = Feed(*[line] * 200, headers=SSE)
+    env.a.feeds.append(feed)
+    reply = await env.layer.open(body(stream=True))
+    got: list[bytes] = []
+    with pytest.raises(OverLimit):
+        async for c in reply.chunks:
+            got.append(c)
+    assert len(got) < 20  # about 333 tokens a line: cut around the 15th
+    assert feed.closed == 1
+    await reply.aclose()
+
+
+async def test_framing_values_do_not_count(tmp_path: Path) -> None:
+    raw = body(stream=True)
+    frame = {
+        "id": "chatcmpl-" + "x" * 50,
+        "object": "chat.completion.chunk",
+        "model": "some-model-name",
+        "system_fingerprint": "fp_" + "y" * 20,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "content": "héllo",  # 6 UTF-8 bytes
+                    "tool_calls": [{"index": 0, "type": "function", "id": "call_1"}],
+                },
+                "finish_reason": "stop",
+                "logprobs": None,
+            }
+        ],
+    }
+    line = b"data: " + json.dumps(frame).encode() + b"\n\n"
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(line, headers=SSE))
+    await drain(await env.layer.open(raw))
+    assert env.store.today().tokens == estimate_tokens(len(raw) + 6)
+
+
+async def test_deeply_nested_delta_does_not_crash_the_count(tmp_path: Path) -> None:
+    nested: Any = "abc"
+    for _ in range(5000):
+        nested = [nested]
+    line = b"data: " + json.dumps({"choices": [{"delta": {"x": nested}}]}).encode() + b"\n\n"
+    raw = body(stream=True)
+    env = Env(tmp_path)
+    env.a.feeds.append(Feed(line, headers=SSE))
+    await drain(await env.layer.open(raw))
+    assert env.store.today().tokens == estimate_tokens(len(raw) + 3)  # json parses this depth

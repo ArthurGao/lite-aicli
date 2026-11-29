@@ -88,26 +88,28 @@ def _total_tokens(obj: Any) -> int | None:
     return total
 
 
-def _utf8_len(value: Any) -> int:
-    return len(value.encode("utf-8", "surrogatepass")) if isinstance(value, str) else 0
+# Values under these keys are framing, at any depth; every other string is text that cost tokens.
+_FRAMING_KEYS = frozenset(
+    {"id", "object", "model", "role", "finish_reason", "type", "system_fingerprint", "index"}
+)
 
 
 def _content_bytes(obj: dict[str, Any]) -> int:
-    """UTF-8 bytes of the text a chat.completion.chunk carries (content, reasoning, tool calls)."""
-    choices = obj.get("choices")
-    if not isinstance(choices, list):
-        return 0
+    """UTF-8 bytes of every string value in a parsed SSE event, except under framing keys.
+
+    Keys never count, nor do numbers, booleans or null. Walked with an explicit stack, so a
+    deeply nested event cannot exhaust the recursion limit.
+    """
     n = 0
-    for choice in choices:
-        delta = choice.get("delta") if isinstance(choice, dict) else None
-        if not isinstance(delta, dict):
-            continue
-        n += _utf8_len(delta.get("content")) + _utf8_len(delta.get("reasoning_content"))
-        calls = delta.get("tool_calls")
-        for call in calls if isinstance(calls, list) else ():
-            function = call.get("function") if isinstance(call, dict) else None
-            if isinstance(function, dict):
-                n += _utf8_len(function.get("name")) + _utf8_len(function.get("arguments"))
+    stack: list[Any] = [obj]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, str):
+            n += len(value.encode("utf-8", "surrogatepass"))
+        elif isinstance(value, dict):
+            stack.extend(v for k, v in value.items() if k not in _FRAMING_KEYS)
+        elif isinstance(value, list):
+            stack.extend(value)
     return n
 
 
@@ -115,11 +117,11 @@ class _ReplyScan:
     """Measures a reply and finds its reported usage as its bytes pass.
 
     An SSE reply is scanned line by line (only the incomplete last line is held, at most
-    `_LINE_LIMIT` bytes). A `data:` line that is a JSON object counts the text it carries; any other
-    line, one that does not parse and one longer than the buffer count all their raw bytes, as does
-    the incomplete line until it ends. The last `data:` object carrying a valid `usage` wins.
-    Any other reply is a JSON body: it counts its wire bytes and is held whole (bounded by
-    `max_reply_bytes`) to be parsed at the end.
+    `_LINE_LIMIT` bytes). A `data:` line that is a JSON object counts its string values outside the
+    framing keys; any other line, one that does not parse and one longer than the buffer count all
+    their raw bytes, as does the incomplete line until it ends. The last `data:` object carrying a
+    valid `usage` wins. Any other reply is a JSON body: it counts its wire bytes and is held whole
+    (bounded by `max_reply_bytes`) to be parsed at the end.
     """
 
     def __init__(self, sse: bool) -> None:
