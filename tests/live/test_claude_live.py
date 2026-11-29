@@ -191,9 +191,10 @@ async def test_an_early_close_counts_at_least_the_prompt_side(local: Local, stat
                 break
     counted = today_tokens(state) - before
     print(f"\nearly close: counted {counted}, the same prompt's prompt_tokens {prompt_side}")
-    # The CLI adds context of its own that varies by a few tokens from run to run (measured 2026-11-30:
-    # 638, 643, 645 for the same prompt), so the reference run's prompt side is matched within 5 %. The
-    # point is that the run's real prompt side is counted, not the byte estimate (~100 here).
+    # The CLI adds context of its own that varies by a few tokens from run to run (measured
+    # 2026-11-30: 638, 643, 645 for the same prompt), so the reference run's prompt side is
+    # matched within 5 %. The point is that the run's real prompt side is counted, not the
+    # byte estimate (~100 here).
     assert counted >= prompt_side * 0.95
 
 
