@@ -13,7 +13,7 @@ from claude_agent_sdk import TextBlock
 from lite_aicli.drivers.claude.driver import ClaudeDriver
 from lite_aicli.drivers.claude.runner import ClaudeRunner
 from lite_aicli.local.library import Local, UpstreamError
-from lite_aicli.upstreams import Upstreams
+from lite_aicli.upstreams import Upstreams, notice
 from lite_aicli.upstreams.base import Upstream
 from lite_aicli.upstreams.cli import CliUpstream
 from lite_aicli.upstreams.config import FEATURES, CliUpstreamConfig, parse
@@ -395,6 +395,7 @@ async def test_from_config_loads_the_file_and_passes_kwargs_to_the_layer(tmp_pat
         return fake
 
     state = tmp_path / "s"
+    notice.accept(state, at(29).date())
     local = Local.from_config(path, state_dir=state, clock=Clock(at(29)), build=build)
     assert [m["id"] for m in local.models()] == ["m1"]
     assert await local.chat_completions(REQ) == {"ok": 1}
@@ -410,6 +411,46 @@ def test_from_config_with_a_missing_file_is_a_config_error(tmp_path: Path) -> No
 
     with pytest.raises(ConfigError):
         Local.from_config(tmp_path / "missing.toml", state_dir=tmp_path / "s")
+
+
+HTTP_ONE = '[upstreams.a]\nkind = "http"\nbase_url = "http://127.0.0.1:1"\nmodels = ["m1"]\n'
+
+
+def test_from_config_refuses_until_the_notice_is_accepted(tmp_path: Path) -> None:
+    from lite_aicli.upstreams.errors import ConfigError
+
+    path = tmp_path / "c.toml"
+    path.write_text(HTTP_ONE)
+    state = tmp_path / "s"
+    with pytest.raises(ConfigError) as caught:
+        Local.from_config(path, state_dir=state)
+    assert caught.value.key == "notice"
+    assert str(caught.value) == notice.NOT_ACCEPTED
+    assert not state.exists()  # refused before the layer made its state dir
+
+
+async def test_from_config_checks_the_layers_default_state_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lite_aicli.upstreams import layer
+    from lite_aicli.upstreams.errors import ConfigError
+
+    path = tmp_path / "c.toml"
+    path.write_text(HTTP_ONE)
+    default = tmp_path / "default-state"
+    monkeypatch.setattr(layer, "default_state_dir", lambda: default)
+    with pytest.raises(ConfigError):
+        Local.from_config(path)
+    notice.accept(default, at(29).date())
+    local = Local.from_config(path)
+    assert [m["id"] for m in local.models()] == ["m1"]
+    await local.aclose()
+
+
+def test_local_built_directly_does_not_check_the_notice(tmp_path: Path) -> None:
+    env = Env(tmp_path)  # its state dir has no accepted notice
+    assert notice.accepted_on(env.state) is None
+    Local(env.layer)  # no raise
 
 
 # --- over CliUpstream and the L0 fake SDK ---------------------------------------------------------

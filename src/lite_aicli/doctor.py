@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from lite_aicli.upstreams import layer
+from lite_aicli.upstreams import layer, notice
 from lite_aicli.upstreams.config import (
     CliUpstreamConfig,
     Config,
@@ -178,6 +178,13 @@ def _http_check(up: HttpUpstreamConfig, models: Callable[[HttpUpstreamConfig], l
     return Check(name, "ok", f"lists {len(up.models)} of {len(up.models)} models")
 
 
+def _notice_check(state_dir: Path) -> Check:
+    when = notice.accepted_on(state_dir)
+    if when is None:
+        return Check("risk notice", "fail", "not accepted: run `liteaicli accept-risk`")
+    return Check("risk notice", "ok", f"accepted on {when}")
+
+
 def run_checks(
     config_path: Path | None,
     *,
@@ -190,15 +197,12 @@ def run_checks(
         config = load(path)
     except ConfigError as exc:
         return [Check("config", "fail", str(exc))]
+    state = state_dir if state_dir is not None else layer.default_state_dir()
     checks = [
         Check("config", "ok", str(path)),
         _mode(path, 0o600, "config file mode"),
-        _mode(
-            state_dir if state_dir is not None else layer.default_state_dir(),
-            0o700,
-            "state dir mode",
-            "not created yet (created on first use)",
-        ),
+        _mode(state, 0o700, "state dir mode", "not created yet (created on first use)"),
+        _notice_check(state),
     ]
     if config.limits.daily_requests is None and config.limits.daily_tokens is None:
         checks.append(Check("daily caps", "warn", "no daily cap set"))

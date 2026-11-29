@@ -12,10 +12,12 @@ from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
 from typing import Any
 
+from lite_aicli.upstreams import layer
 from lite_aicli.upstreams.base import IGNORED_HEADER, UpstreamReply
 from lite_aicli.upstreams.config import load
 from lite_aicli.upstreams.errors import AicliError, BadRequest, UpstreamLost
 from lite_aicli.upstreams.layer import Upstreams
+from lite_aicli.upstreams.notice import require_accepted
 from lite_aicli.upstreams.sse import DATA, DONE, LineSplitter
 
 _TYPE = re.compile(r"[a-z0-9_]{1,64}")
@@ -120,7 +122,12 @@ class Local:
 
     @classmethod
     def from_config(cls, path: Path | None = None, **kwargs: Any) -> Local:
-        return cls(Upstreams(load(path), **kwargs))
+        """`Local` over the configuration file; refuses (`ConfigError`, key `notice`) until the
+        risk notice is accepted in the state dir it will use (`liteaicli accept-risk`)."""
+        config = load(path)
+        state_dir = kwargs.get("state_dir")
+        require_accepted(state_dir if state_dir is not None else layer.default_state_dir())
+        return cls(Upstreams(config, **kwargs))
 
     async def chat_completions(
         self, request: Mapping[str, Any], *, upstream: str | None = None

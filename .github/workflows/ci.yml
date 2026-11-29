@@ -2,6 +2,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]   # a release: the package job's wheel and sdist go to the GitHub Release
   pull_request:
 
 permissions:
@@ -21,3 +22,44 @@ jobs:
       - run: uv run ruff check && uv run ruff format --check
       - run: uv run mypy
       - run: uv run pytest
+
+  # Users install the release wheel by URL (design §13, §14 L2): build it, install it alone with
+  # the `serve` extra in a clean environment and run scripts/smoke.py there (a fake upstream on
+  # loopback; no real CLI). On a v* tag the release job publishes exactly what this job built.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2   # v10.3.3
+        with:
+          version: "0.10.8"
+      - run: uv build --out-dir dist
+      - name: the tag names the version being released
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test -f "dist/lite_aicli-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+      - name: the wheel says it is typed (PEP 561)
+        run: python3 -c "import glob, zipfile; assert 'lite_aicli/py.typed' in zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist()"
+      - name: the wheel works from a clean venv
+        run: |
+          uv venv --python 3.12 /tmp/clean
+          uv pip install --python /tmp/clean "$(ls dist/*.whl)[serve]"
+          cd /tmp && /tmp/clean/bin/python -I "$GITHUB_WORKSPACE/scripts/smoke.py"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        with:
+          name: dist
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # this job only: create the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

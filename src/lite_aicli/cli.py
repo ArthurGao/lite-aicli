@@ -1,4 +1,4 @@
-"""The `liteaicli` command line: `serve`, `status`, `doctor` (design §3). No logic lives here."""
+"""The `liteaicli` command line: `serve`, `accept-risk`, `status`, `doctor`. No logic lives here."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Annotated
 import typer
 
 from lite_aicli import doctor
-from lite_aicli.upstreams import layer
+from lite_aicli.upstreams import layer, notice
 from lite_aicli.upstreams.config import load
 from lite_aicli.upstreams.errors import AicliError, ConfigError
 
@@ -62,6 +62,9 @@ def serve(
     """Serve the OpenAI-compatible endpoint on this computer's loopback address."""
     with _expected_errors():
         cfg = load(config)
+        if notice.accepted_on(layer.default_state_dir()) is None:
+            typer.echo(f"{notice.NOTICE}\n{notice.NOT_ACCEPTED}", err=True)
+            raise typer.Exit(2)
         try:
             server = importlib.import_module(_SERVER_MODULE)
         except ImportError as exc:
@@ -73,6 +76,14 @@ def serve(
         upstreams = layer.Upstreams(cfg)
         token = os.environ.get("LITEAICLI_LOCAL_TOKEN") or None
         server.run(upstreams, port=port, local_token=token)
+
+
+@app.command("accept-risk")
+def accept_risk() -> None:
+    """Print the risk notice and record that you accept it (needed once before first use)."""
+    with _expected_errors():
+        path = notice.accept(layer.default_state_dir(), _now().date())
+    typer.echo(f"{notice.NOTICE}\naccepted: recorded in {path}")
 
 
 @app.command()

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
         UsageUnavailable,
     )
 
-__version__ = "0.0.0"
+__version__ = "0.1.0"  # equals pyproject.toml and the installed metadata (a test pins it)
 
 _LOCAL = {"Local", "UpstreamError"}
 _ERRORS = {

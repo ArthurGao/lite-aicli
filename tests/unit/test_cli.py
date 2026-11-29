@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 from lite_aicli import cli, doctor
 from lite_aicli.doctor import Check
 from lite_aicli.local import server
-from lite_aicli.upstreams import layer
+from lite_aicli.upstreams import layer, notice
 from lite_aicli.upstreams.log import LogEntry, UsageLog
 from lite_aicli.upstreams.usage import UsageStore
 from tests.layer_fakes import at
@@ -31,13 +31,20 @@ runner = CliRunner()
 
 
 @pytest.fixture
-def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def unaccepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "state"
     monkeypatch.setattr(layer, "default_state_dir", lambda: path)
     monkeypatch.setattr(cli, "_now", lambda: at(29))
     monkeypatch.delenv("LITEAICLI_LOCAL_TOKEN", raising=False)
     monkeypatch.delenv("LITEAICLI_CONFIG", raising=False)
     return path
+
+
+@pytest.fixture
+def state(unaccepted: Path) -> Path:
+    """A state dir where the risk notice (L2) was accepted, as it is on a set-up computer."""
+    notice.accept(unaccepted, at(29).date())
+    return unaccepted
 
 
 @pytest.fixture
@@ -226,10 +233,44 @@ def test_doctor_turns_an_expected_error_into_a_message_and_exit_1(
 
 
 def test_doctor_checks_the_state_dir_the_layer_names_at_run_time(
-    state: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
+    unaccepted: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    state = unaccepted  # not made yet: the test makes it with a loose mode
     monkeypatch.setattr(doctor, "_fetch_models", lambda up: list(up.models))
     state.mkdir(mode=0o755)
     state.chmod(0o755)
     result = runner.invoke(cli.app, ["doctor", "--config", str(cfg)])
     assert "[warn] state dir mode: mode is 755, expected 700" in result.stdout
+
+
+# --- the first-run risk notice (L2) ---------------------------------------------------------------
+
+
+def test_accept_risk_prints_the_notice_and_records_acceptance(unaccepted: Path) -> None:
+    state = unaccepted
+    result = runner.invoke(cli.app, ["accept-risk"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        f"{notice.NOTICE}\naccepted: recorded in {state / 'accepted-notice'}\n"
+    )
+    assert (state / "accepted-notice").read_text() == "version 1\naccepted 2026-11-29\n"
+
+
+def test_serve_before_acceptance_prints_the_notice_and_exits_2(
+    unaccepted: Path, cfg: Path, recorder: RunRecorder
+) -> None:
+    result = runner.invoke(cli.app, ["serve", "--config", str(cfg)])
+    assert result.exit_code == 2
+    assert result.stderr == f"{notice.NOTICE}\n{notice.NOT_ACCEPTED}\n"
+    assert "run `liteaicli accept-risk` first" in result.stderr
+    assert result.stdout == ""
+    assert recorder.calls == []
+    assert not (unaccepted / "accepted-notice").exists()
+
+
+def test_serve_runs_once_the_notice_is_accepted(
+    unaccepted: Path, cfg: Path, recorder: RunRecorder
+) -> None:
+    assert runner.invoke(cli.app, ["accept-risk"]).exit_code == 0
+    assert runner.invoke(cli.app, ["serve", "--config", str(cfg)]).exit_code == 0
+    assert recorder.calls == [{"models": ["m1"], "port": 8761, "local_token": None}]

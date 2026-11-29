@@ -1,6 +1,6 @@
 [project]
 name = "lite-aicli"
-version = "0.0.0"
+version = "0.1.0"
 description = "Official AI CLIs as plain model calls on the user's own subscription"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -50,13 +50,15 @@ exclude = ["*.md"]
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["src", "tests"]
+files = ["src", "tests", "scripts"]
 mypy_path = "src"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not live'"
 markers = [
     "layer_warnings: the test expects a WARNING from lite_aicli.upstreams.layer",
+    "live: the real CLI on the owner's subscription; needs LITEAICLI_LIVE=1, run only when asked",
 ]

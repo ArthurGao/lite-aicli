@@ -15,6 +15,7 @@ import pytest
 
 from lite_aicli import doctor
 from lite_aicli.doctor import Check, run_checks
+from lite_aicli.upstreams import notice
 from lite_aicli.upstreams.config import HttpUpstreamConfig
 from tests.layer_fakes import at
 
@@ -86,11 +87,14 @@ def test_a_clean_setup_is_all_ok(
     auth(monkeypatch, {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"})
     # B5: a clean setup has a daily cap (without one, doctor warns)
     cfg = write_config(tmp_path, CLI_TOML + "[limits]\ndaily_requests = 100\n")
-    checks = run_checks(cfg, environ={"PATH": "/bin"}, state_dir=state_dir(tmp_path))
+    state = state_dir(tmp_path)
+    notice.accept(state, at(29).date())  # L2: a clean setup has accepted the risk notice
+    checks = run_checks(cfg, environ={"PATH": "/bin"}, state_dir=state)
     assert [(c.name, c.status) for c in checks] == [
         ("config", "ok"),
         ("config file mode", "ok"),
         ("state dir mode", "ok"),
+        ("risk notice", "ok"),
         ("sub: claude CLI", "ok"),
         ("sub: claude login", "ok"),
     ]
@@ -452,3 +456,26 @@ def test_no_daily_cap_warns(tmp_path: Path, limits: str, warned: bool) -> None:
     )
     caps = [c for c in checks if c.name == "daily caps"]
     assert caps == ([Check("daily caps", "warn", "no daily cap set")] if warned else [])
+
+
+# --- the risk notice (L2) -------------------------------------------------------------------------
+
+
+def test_the_notice_is_ok_once_accepted_and_names_the_date(tmp_path: Path) -> None:
+    from datetime import date
+
+    state = state_dir(tmp_path)
+    notice.accept(state, date(2026, 11, 30))
+    cfg = write_config(tmp_path, HTTP_TOML + "[limits]\ndaily_requests = 1\n")
+    checks = by_name(run_checks(cfg, environ={}, state_dir=state, models=lambda c: ["m1", "m2"]))
+    assert checks["risk notice"] == Check("risk notice", "ok", "accepted on 2026-11-30")
+
+
+def test_the_notice_fails_until_accepted(tmp_path: Path) -> None:
+    cfg = write_config(tmp_path, HTTP_TOML)
+    checks = by_name(
+        run_checks(cfg, environ={}, state_dir=state_dir(tmp_path), models=lambda c: ["m1", "m2"])
+    )
+    assert checks["risk notice"] == Check(
+        "risk notice", "fail", "not accepted: run `liteaicli accept-risk`"
+    )
