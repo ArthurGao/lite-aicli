@@ -317,3 +317,29 @@ def test_a_non_finite_number_in_arguments_is_not_a_written_call(constant: str) -
 
     assert call.args is None
     assert call.end == text.index(">") + 1  # just past the tag: no JSON object was read
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        '{"x":1e999}',
+        '{"x":-1e999}',
+        '[{"a":1e999}]',  # not an object: no call either way
+        '{"a":[{"b":-1e999}]}',
+        '{"a":{"b":NaN}}',
+        '{"a":[1,Infinity]}',
+        '{"a":{"b":[-Infinity]}}',
+    ],
+)
+def test_overflowing_or_nested_non_finite_numbers_are_not_written_calls(args: str) -> None:
+    text = f'<tool_call name="f">{args}</tool_call>'
+
+    [call] = written_calls(text)
+
+    assert call.args is None
+
+
+def test_a_finite_float_in_arguments_still_reads() -> None:
+    [call] = written_calls('<tool_call name="f">{"x":1.5e3,"y":-0.0}</tool_call>')
+
+    assert call.args == {"x": 1500.0, "y": -0.0}

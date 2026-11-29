@@ -9,6 +9,7 @@ The format is ported byte for byte from the llm-gateway implementation.
 
 import html
 import json
+import math
 import re
 from dataclasses import dataclass
 from itertools import islice
@@ -74,8 +75,16 @@ def _refuse_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
-# NaN, Infinity and -Infinity are not JSON: the hook refuses them, so such a call has no args.
-_DECODER = json.JSONDecoder(parse_constant=_refuse_constant)
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # 1e999 overflows to infinity
+        raise ValueError(f"{text} is not a finite number")
+    return value
+
+
+# NaN, Infinity, -Infinity and overflowing floats are not JSON numbers a call may carry: the hooks
+# refuse them, so such a call has no args.
+_DECODER = json.JSONDecoder(parse_constant=_refuse_constant, parse_float=_finite_float)
 # Bounds on reading a reply back: each tag must not copy the whole rest of the text.
 _MAX_WRITTEN_CALLS = 16
 _MAX_ARGS_CHARS = 64_000

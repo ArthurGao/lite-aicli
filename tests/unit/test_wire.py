@@ -567,3 +567,9 @@ def test_tool_parameters_without_a_type_are_accepted() -> None:
     assert parse_request(req(tools=[tool("f", parameters=schema)])).tools == (
         ToolSpec("f", "", schema),
     )
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+def test_compact_json_refuses_non_finite_numbers(bad: float) -> None:
+    with pytest.raises(ValueError):
+        compact_json({"a": [bad]})

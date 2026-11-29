@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
@@ -15,7 +16,7 @@ from lite_aicli.drivers.claude.runner import ClaudeRunner
 from lite_aicli.upstreams.base import Upstream, UpstreamReply, reply_header_allowed
 from lite_aicli.upstreams.cli import CliUpstream
 from lite_aicli.upstreams.config import CliUpstreamConfig
-from lite_aicli.upstreams.errors import UpstreamLost
+from lite_aicli.upstreams.errors import ConfigError, UpstreamLost
 from tests.fakes import (
     FakeQuery,
     RecordingTransport,
@@ -75,7 +76,7 @@ async def test_a_whole_reply_is_one_compact_json_chunk() -> None:
 
 async def test_a_stream_is_sse_data_lines_then_done() -> None:
     fq = FakeQuery(
-        [INIT, stream_text("He"), stream_text("llo"), assistant(TextBlock("Hello")), result()]
+        [INIT, stream_text("He"), stream_text("llo 你好"), assistant(TextBlock("Hello")), result()]
     )
     reply = await open_(upstream(fq), request(stream=True))
 
@@ -90,12 +91,13 @@ async def test_a_stream_is_sse_data_lines_then_done() -> None:
             "model": "m",
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish, "logprobs": None}],
         }
-        return b"data: " + json.dumps(body, separators=(",", ":")).encode() + b"\n\n"
+        text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        return b"data: " + text.encode() + b"\n\n"
 
     assert chunks == [
         line({"role": "assistant", "content": ""}),
         line({"content": "He"}),
-        line({"content": "llo"}),
+        line({"content": "llo 你好"}),
         line({}, "stop"),
         b"data: [DONE]\n\n",
     ]
@@ -221,3 +223,121 @@ async def test_cancelling_open_closes_the_sdk_generator() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert fq.closed
+
+
+class _Scripted:
+    """A driver whose stream, complete and construction behave as the test says."""
+
+    name = "fake"
+    features: frozenset[str] = frozenset()
+
+    def __init__(self, items: list[Any], *, raises_at_call: bool = False, closable: bool = True):
+        self.items = items
+        self.raises_at_call = raises_at_call
+        self.closable = closable
+
+    def ignored(self, request: Mapping[str, Any]) -> tuple[str, ...]:
+        return ()
+
+    async def complete(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return {"x": float("inf")}
+
+    def stream(self, request: Mapping[str, Any]) -> Any:
+        if self.raises_at_call:
+            raise RuntimeError("secret")
+        items = self.items
+
+        async def gen() -> AsyncIterator[dict[str, Any]]:
+            for item in items:
+                yield item
+
+        if self.closable:
+            return gen()
+
+        class NoClose:
+            def __aiter__(self) -> Any:
+                return self
+
+            def __init__(self) -> None:
+                self.it = gen()
+
+            async def __anext__(self) -> dict[str, Any]:
+                return await self.it.__anext__()
+
+        return NoClose()
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_a_non_finite_number_in_a_whole_reply_is_a_502_reply() -> None:
+    reply = await open_(CliUpstream(CONFIG, driver=_Scripted([])), request())
+
+    assert reply.status == 502
+    body = json.loads(b"".join(await drain(reply)))
+    assert body["error"]["type"] == "liteaicli_upstream_error"
+
+
+async def test_a_non_finite_number_in_the_first_chunk_is_a_502_reply() -> None:
+    up = CliUpstream(CONFIG, driver=_Scripted([{"x": float("inf")}]))
+    reply = await open_(up, request(stream=True))
+
+    assert reply.status == 502
+    assert json.loads(b"".join(await drain(reply)))["error"]["type"] == "liteaicli_upstream_error"
+
+
+async def test_a_non_finite_number_in_a_later_chunk_is_upstream_lost() -> None:
+    up = CliUpstream(CONFIG, driver=_Scripted([{"x": 1}, {"x": float("nan")}]))
+    reply = await open_(up, request(stream=True))
+
+    with pytest.raises(UpstreamLost) as raised:
+        _ = [c async for c in reply.chunks]
+
+    assert "ValueError" in raised.value.message
+
+
+async def test_a_stream_that_ends_before_its_first_chunk_is_a_502_reply() -> None:
+    reply = await open_(CliUpstream(CONFIG, driver=_Scripted([])), request(stream=True))
+
+    assert reply.status == 502
+    raw = b"".join(await drain(reply))
+    assert json.loads(raw)["error"]["type"] == "liteaicli_upstream_error"
+    assert b"[DONE]" not in raw
+
+
+async def test_a_driver_raising_when_stream_is_called_is_a_502_reply() -> None:
+    up = CliUpstream(CONFIG, driver=_Scripted([], raises_at_call=True))
+    reply = await open_(up, request(stream=True))
+
+    assert reply.status == 502
+    assert b"secret" not in b"".join(await drain(reply))
+
+
+async def test_a_stream_without_aclose_is_still_served_and_closed_safely() -> None:
+    up = CliUpstream(CONFIG, driver=_Scripted([{"a": 1}], closable=False))
+    reply = await open_(up, request(stream=True))
+
+    assert await drain(reply) == [b'data: {"a":1}\n\n', b"data: [DONE]\n\n"]
+    await reply.aclose()
+
+
+def test_a_missing_claude_extra_is_a_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    real = builtins.__import__
+
+    def refuse(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("lite_aicli.drivers.claude"):
+            raise ModuleNotFoundError("No module named 'claude_agent_sdk' secret")
+        return real(name, *args, **kwargs)
+
+    for mod in [m for m in sys.modules if m.startswith("lite_aicli.drivers.claude")]:
+        monkeypatch.delitem(sys.modules, mod)
+    monkeypatch.setattr(builtins, "__import__", refuse)
+
+    with pytest.raises(ConfigError) as raised:
+        CliUpstream(CONFIG)
+
+    assert raised.value.key == "upstreams.sub.driver"
+    assert "lite-aicli[claude]" in str(raised.value)
+    assert "secret" not in str(raised.value)

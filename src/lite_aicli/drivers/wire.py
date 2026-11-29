@@ -270,8 +270,11 @@ def ignored_params(body: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def compact_json(value: Any) -> str:
-    """JSON without spaces and without ASCII escaping: the one encoding used for tool arguments."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    """JSON without spaces and without ASCII escaping: the one encoding used for tool arguments.
+
+    Raises ValueError for NaN and infinity: they are not JSON.
+    """
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def tool_calls_wire(calls: Sequence[ToolCall], *, indexed: bool) -> list[dict[str, Any]]:
