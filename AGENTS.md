@@ -28,7 +28,8 @@ If a change must contradict the design, update the design in the same change and
 layer, `Local`, `liteaicli serve` / `status` / `doctor` / `accept-risk`). **A0–A3 done 2026-11-30: v0.2.0** —
 the protocol, the connector (`liteaicli connect`) and the hub (connect endpoint, pairing tokens and
 `liteaicli hub token`, the OpenAI-compatible facade, `liteaicli hub serve`), end to end on fakes and loopback
-(design §14). Next: A4 (host A adopts, in its repository, plan mode first), A5, A6, then D0–D1.
+(design §14). **A4 done 2026-11-30**: host A mounts the hub and serves roles through the connector, accepted on
+the owner's machine. Next: A5 (Codex / Gemini / Copilot CLI drivers), A6 (several accounts in one host), then D0–D1.
 
 ## Rules
 

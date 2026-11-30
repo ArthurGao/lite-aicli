@@ -3,8 +3,9 @@
 **Status: A0–A3 done (2026-11-30): v0.2.0 — the connector (`liteaicli connect`) and the hub (connect
 endpoint, pairing tokens, the OpenAI-compatible facade, `liteaicli hub serve`) on top of L2's v0.1.0 for local
 use (the Claude driver, the upstream layer, `Local`, `serve` / `status` / `doctor` / `accept-risk`); every test
-on fakes and loopback, the smoke script on the installed wheel (§14 A0–A3 record). Next: A4 (host A adopts, in
-its repository), A5, A6, then D0–D1. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
+on fakes and loopback, the smoke script on the installed wheel (§14 A0–A3 record). A4 done 2026-11-30: host A
+mounts the hub and serves roles through the connector, accepted on the owner's machine (§14 A4 record). Next: A5,
+A6, then D0–D1. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
 personal learning web app that brings its own LLM layer (host A below, §12).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
@@ -1253,6 +1254,27 @@ were handled.)
   a hub that `connect` then refuses with exit 2). The 4426 stop is built as "close 4400 at once, then read the
   hub's close frame": a 4426 that came first or crossed our close stops the connector with exit 4.
 
+**A4 record (2026-11-30).** Built in host A's repository under its own rules (plan mode, its close-out: /simplify,
+Codex, re-run every check); lite-aicli itself is unchanged, host A pins the v0.2.0 wheel (`[hub]`).
+
+- **What host A built**: the hub mounted at `/aicli` in its own ASGI app, only with its job worker in the same
+  process (the reconnect watcher lives there); a provider entry of its existing `openai_compatible` kind pointing
+  at `http://127.0.0.1:<port>/aicli/a/<account>/v1` with the facade key; the facade's `liteaicli_connector_offline`
+  and `liteaicli_over_limit` types (read from pydantic-ai's `ModelHTTPError.provider_error_type`) mapped to its own
+  error codes with a fixed message; background jobs pause on them without spending an attempt and without leaving
+  a failed row, retry after 6 h at the latest, and resume as soon as the account's connection comes back; the
+  facade path blocked in its reverse proxy; a health field for the connector that never degrades the overall
+  status. On its VM only two roles move to the connector; the rest stay where they were (owner, 2026-11-30).
+- **Acceptance, on the owner's machine** (host A, its steward and the connector all local; every role through
+  the facade on `claude-haiku-5-5`): with the connector off, "generate all" on two nodes left both jobs pending,
+  0 attempts, no message rows, next retry in ~6 h; `liteaicli connect` attached, both jobs resumed at once and
+  finished (`node.explain`, then `notes.update`, `kb.draft_entry`, `judge.freshness` in the background), 7 calls in
+  lite-aicli's log, all 200 with reported (not estimated) usage. The facade refused a request carrying
+  `X-Forwarded-For` (403).
+- **Found on the way**: the OpenAI SDK under a host's provider retries a 503 / 429 twice by default, so an offline
+  answer reaches the user 1–3 s late (left); a host whose roles reach the facade under another URL shape loses its
+  offline pre-check (host A's note).
+
 ## 15. Open questions
 
 1. Settled 2026-11-29 (§5.4): settings the CLI cannot honour are accepted and reported in
@@ -1263,8 +1285,8 @@ were handled.)
 3. **How far the token estimate is from reported usage** (§5.5: bytes ÷ 3). It only has to err high; A1
    measures it on recorded replies (English, Chinese, tool calls, streamed) and adjusts the divisor if it does
    not. The body stays unchanged: the connector never adds `stream_options` on the host's behalf.
-4. **Host A's background jobs when the connector is offline for days**: pause indefinitely, or expire. Host A's
-   decision at A4.
+4. Settled 2026-11-30 (owner, A4): host A's background jobs **pause indefinitely** while the connector is offline
+   — no attempt is spent, nothing is written — and resume when it reconnects (§14 A4 record).
 5. **The `copilot` channel's unknowns** (§9, stage D0): tool pass-through, structured output, streaming, how
    a call is counted, and whether GitHub's terms for the SDK say anything about apps used by people other
    than the developer.
