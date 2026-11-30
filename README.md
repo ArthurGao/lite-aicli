@@ -124,6 +124,21 @@ The steps below are for a program on this computer; the connector and the hub fo
 
 Running `liteaicli serve` at login is not automated; start it yourself when a program needs it.
 
+An app built on lite-model (the lite-ai stack) needs no code change: point its backend at the endpoint with
+lite-model's `openai` type, the token in the variable it names, and the channel set to `subscription`.
+Checked 2026-11-30 with glassdesk end to end (its agent loop with tool calls, a knowledge-base search and a cited
+answer) on `claude-haiku-5-5`:
+
+```sh
+LITEAICLI_LOCAL_TOKEN=…                  # the token `liteaicli serve` was started with
+GLASSDESK_LLM__BACKENDS='{"aicli": {"type": "openai", "base_url": "http://127.0.0.1:8761/v1", "api_key_env": "LITEAICLI_LOCAL_TOKEN", "channel": "subscription"}}'
+GLASSDESK_LLM__BACKEND=aicli
+GLASSDESK_LLM__MODEL=claude-haiku-5-5    # one of the models in your configuration
+```
+
+The endpoint binds loopback only, so an app in a container on this computer cannot reach it (the container's
+`127.0.0.1` is its own): run the app on the computer itself.
+
 ## Connect to an app hosted elsewhere (your computer)
 
 `liteaicli connect` dials out to the app's hub over a WebSocket and serves the hub's requests on your
