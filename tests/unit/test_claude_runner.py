@@ -140,7 +140,13 @@ async def test_isolation_options_for_a_plain_call() -> None:
         False,
     )
     assert o.effort is None  # not passed in L0
-    assert (o.env, o.extra_args, o.add_dirs, o.cli_path) == ({}, {}, [], None)
+    # Claude Code saves no session of the call (rule 15: no prompt or reply text kept on disk).
+    assert (o.env, o.extra_args, o.add_dirs, o.cli_path) == (
+        {},
+        {"no-session-persistence": None},
+        [],
+        None,
+    )
     assert fq.prompt == "P"
     # The transport is built from the same prompt and options, and is what query() receives.
     (transport,) = RecordingTransport.made
@@ -173,6 +179,7 @@ async def test_isolation_holds_on_every_call_shape(tools: int, schema: int, part
         [],
     )
     assert (o.strict_mcp_config, o.verbatim_prompts, o.effort) == (True, True, None)
+    assert o.extra_args == {"no-session-persistence": None}
     assert o.allowed_tools == (["mcp__client__get_weather"] if tools else [])
     assert list(cast(dict[str, Any], o.mcp_servers)) == (["client"] if tools else [])
     assert (o.hooks is None) == (not tools)

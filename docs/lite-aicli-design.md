@@ -432,6 +432,10 @@ A plain model call means, for every driver:
   llm-gateway measured). No turn runs a tool. The usage of every turn counts toward the caps (§5.5), and the
   reply's `usage` is the sum.
 - **An empty temporary working directory**, removed afterwards, so there is no project to read.
+- **No session kept by the CLI.** A CLI that saves its runs (Claude Code writes each one, prompt and reply,
+  under `~/.claude/projects/<cwd>/`) is told not to: for Claude, `--no-session-persistence`, honoured in the
+  Agent SDK's stream-json mode (measured 2026-11-30 on SDK 0.2.174 / CLI 2.1.310: 0 transcripts with it, 1
+  without; `test_a_call_leaves_no_claude_code_session` checks it live). Rule 15 keeps no prompt or reply text.
 - **None of the user's configuration**: no user, project or local settings, no `CLAUDE.md`, no hooks, no MCP
   servers of the user's. An empty directory does not achieve this by itself (user-level settings load from
   the home directory), so each driver names the mechanism it uses and has a test for it; see the Claude
@@ -1253,6 +1257,12 @@ were handled.)
   the configuration refusing a plain hub that names `localhost` (only `dial_url` refuses it, so `doctor` accepts
   a hub that `connect` then refuses with exit 2). The 4426 stop is built as "close 4400 at once, then read the
   hub's close frame": a 4426 that came first or crossed our close stops the connector with exit 4.
+
+**v0.2.1 (2026-11-30).** The Claude driver passed no `--no-session-persistence`, so every call left a Claude
+Code session (the full prompt and reply) in a folder named after its deleted temporary cwd; found by the owner
+asking whether host A's conversations show in Claude Code (39 folders after one day of tests, deleted). Fixed
+by the flag (§5.4), red first in the unit tests (every call shape) and live. llm-gateway's `claude-agent-sdk`
+backend does the same and is left to its own repository.
 
 **A4 record (2026-11-30).** Built in host A's repository under its own rules (plan mode, its close-out: /simplify,
 Codex, re-run every check); lite-aicli itself is unchanged, host A pins the v0.2.0 wheel (`[hub]`).

@@ -43,7 +43,8 @@ the owner's machine. Next: A5 (Codex / Gemini / Copilot CLI drivers), A6 (severa
    models the user listed, read from the body (there is no "all", and no header selects a model or profile); an
    `http` upstream must be loopback, checked against the address actually connected to; no redirects; no header
    from the hub is used for authentication (design §5.3). Widening any of these is a design change.
-   A driver runs the CLI with none of its own tools, a fixed turn limit, in an empty temporary directory, with
+   A driver runs the CLI with none of its own tools, a fixed turn limit, in an empty temporary directory, saving no
+   session of its own, with
    none of the user's configuration (no setting sources, the driver's own MCP list: an empty directory alone
    does not do this), and with the variables that would switch billing removed from the child's environment
    (design §5.4). Tool calls from the model are handed back to the host and never executed here.

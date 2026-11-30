@@ -322,6 +322,10 @@ def _sdk_options(
         model=model,
         output_format={"type": "json_schema", "schema": schema} if schema is not None else None,
         include_partial_messages=partial,
+        # Claude Code saves every run as a session transcript under ~/.claude/projects/<cwd>/,
+        # the whole prompt and reply; rule 15 keeps no such text. Measured 2026-11-30 on SDK 0.2.174
+        # / CLI 2.1.310: honoured in the SDK's stream-json mode (0 transcripts with it, 1 without).
+        extra_args={"no-session-persistence": None},
     )
 
 

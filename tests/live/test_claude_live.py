@@ -93,6 +93,24 @@ async def test_text(local: Local) -> None:
     print("\ntext usage:", reply.get("usage"))
 
 
+async def test_a_call_leaves_no_claude_code_session(local: Local) -> None:
+    """Claude Code would save the run as a session under ~/.claude/projects/<the call's temporary
+    cwd>/, with the whole prompt and reply; the driver turns that off (rule 15)."""
+    projects = Path.home() / ".claude" / "projects"
+
+    def sessions() -> set[str]:
+        if not projects.is_dir():
+            return set()
+        return {p.name for p in projects.iterdir() if "liteaicli-claude-" in p.name}
+
+    before = sessions()
+    reply = await local.chat_completions(
+        {"model": MODEL, "messages": user("Reply with exactly the word: pong")}
+    )
+    assert "pong" in reply["choices"][0]["message"]["content"].lower()
+    assert sessions() - before == set()
+
+
 async def test_a_tool_call_is_handed_back_and_not_run(local: Local) -> None:
     reply = await local.chat_completions(
         {

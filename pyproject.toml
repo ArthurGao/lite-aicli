@@ -1,6 +1,6 @@
 [project]
 name = "lite-aicli"
-version = "0.2.0"
+version = "0.2.1"
 description = "Official AI CLIs as plain model calls on the user's own subscription"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

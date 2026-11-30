@@ -23,6 +23,8 @@ are built and tested on fakes, end to end (stages L0–L2, A0–A3). See `docs/l
 - Pairing with an app lets that app spend your subscription, within the daily caps you set. Stop the connector
   to end it.
 - lite-aicli never reads or sends your credentials. You sign in with each vendor's own tool.
+- It keeps no copy of what you send or receive: no prompt or reply text in its log, and the CLI is told to save
+  no session (Claude Code otherwise keeps every run under `~/.claude/projects/`).
 
 ## Channels: basis and date checked
 
