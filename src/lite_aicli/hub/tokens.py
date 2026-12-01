@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import json
@@ -405,6 +404,8 @@ class FileTokenStore(_BaseStore):
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
+        import fcntl  # the hub runs on POSIX only (design §15); importable elsewhere
+
         fd = os.open(self._lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(fd, 0o600)

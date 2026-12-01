@@ -1,4 +1,3 @@
-import fcntl
 import json
 import logging
 import os
@@ -10,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from lite_aicli import common
 from lite_aicli.upstreams import usage
 from lite_aicli.upstreams.usage import DayUsage, ReservationSnapshot, UsageStore, estimate_tokens
 
@@ -220,12 +220,12 @@ def test_lock_fd_is_closed_when_flock_fails(
         closed.append(fd)
         real_close(fd)
 
-    def boom(fd: int, op: int) -> None:
+    def boom(fd: int, *, shared: bool = False) -> None:
         raise OSError("flock failed")
 
     monkeypatch.setattr(os, "open", spy_open)
     monkeypatch.setattr(os, "close", spy_close)
-    monkeypatch.setattr(fcntl, "flock", boom)
+    monkeypatch.setattr(common, "lock_fd", boom)
     with pytest.raises(OSError, match="flock failed"):
         UsageStore(tmp_path, Clock(at(29))).add(requests=1)
     lock_fds = opened[-1:]
@@ -285,7 +285,10 @@ def test_two_stores_racing_add_if_below_never_pass_the_limit(tmp_path: Path) -> 
     assert stores[1].today() == DayUsage("2026-11-29", 50, 0)
 
 
+@pytest.mark.posix  # Windows locks are exclusive only
 def test_today_takes_a_shared_lock_so_readers_do_not_wait_on_readers(tmp_path: Path) -> None:
+    import fcntl
+
     store = UsageStore(tmp_path, Clock(at(29)))
     store.add(requests=1, tokens=2)
     fd = os.open(tmp_path / "usage.json.lock", os.O_RDWR)
