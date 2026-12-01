@@ -69,3 +69,24 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.get_closest_marker("posix") is not None:
             item.add_marker(skip)
+
+
+# TEMPORARY diagnostic (W1): on the Windows runner a SIGINT reaches the test process. Record which
+# test was running and where, instead of letting it end the session.
+if os.name == "nt":
+    import signal
+    import sys
+    import traceback
+
+    _current: list[str] = ["(none)"]
+
+    def _diagnose_sigint(signum: int, frame: Any) -> None:
+        sys.__stderr__.write(f"\nLITEAICLI-DIAG SIGINT during {_current[0]}\n")
+        sys.__stderr__.write("".join(traceback.format_stack(frame)) + "\n")
+        sys.__stderr__.flush()
+
+    signal.signal(signal.SIGINT, _diagnose_sigint)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_setup(item: pytest.Item) -> None:
+        _current[0] = item.nodeid
