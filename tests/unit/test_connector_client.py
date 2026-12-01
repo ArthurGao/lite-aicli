@@ -51,6 +51,8 @@ PATH = "/v1/chat/completions"
 JSON = (("content-type", "application/json"),)
 _WAKE = object()
 
+pytestmark = pytest.mark.posix  # the hub and connector run on POSIX only (design §15)
+
 
 # ---- fakes --------------------------------------------------------------------------------------
 
@@ -1297,6 +1299,7 @@ from websockets.typing import Subprotocol
 from lite_aicli.connector.client import run_until_signalled
 from lite_aicli.protocol import SUBPROTOCOL, Chunk, Request, Welcome, decode, encode
 from tests.layer_fakes import Env, GatedFeed, body, config
+
 
 async def main():
     env = Env(Path(tempfile.mkdtemp()))

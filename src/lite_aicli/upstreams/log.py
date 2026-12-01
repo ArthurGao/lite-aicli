@@ -7,12 +7,13 @@ next line, under an exclusive `flock` on the file, so two writers never rotate t
 
 from __future__ import annotations
 
-import fcntl
+import contextlib
 import json
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from lite_aicli.common import WINDOWS, lock_fd, locked_file, restrict_to_owner
 from lite_aicli.upstreams.usage import ensure_private_dir
 
 _FILE = "log.jsonl"
@@ -48,6 +49,9 @@ class UsageLog:
         line = json.dumps(asdict(entry), ensure_ascii=False) + "\n"
         ensure_private_dir(self._dir)
         path = self._dir / _FILE
+        if WINDOWS:
+            self._write_windows(path, line)
+            return
         fd = self._open_current(path)
         try:
             data = memoryview(line.encode("utf-8"))
@@ -56,13 +60,29 @@ class UsageLog:
         finally:
             os.close(fd)  # releases the lock
 
+    def _write_windows(self, path: Path, line: str) -> None:
+        """Windows: a file open elsewhere cannot be renamed, so writers serialize on a lock file
+        beside the log, and a rotation that a reader blocks waits for the next write."""
+        with locked_file(self._dir / (_FILE + ".lock")):
+            if path.exists() and path.stat().st_size > self._max_bytes:
+                with contextlib.suppress(PermissionError):
+                    os.replace(path, path.with_name(_FILE + ".1"))
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            fd = os.open(path, flags, 0o600)
+            try:
+                data = memoryview(line.encode("utf-8"))
+                while data:
+                    data = data[os.write(fd, data) :]
+            finally:
+                os.close(fd)
+
     def _open_current(self, path: Path) -> int:
         """The log file opened for appending and locked, rotated first if it passed the size."""
         while True:
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
-                os.fchmod(fd, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                restrict_to_owner(fd)
+                lock_fd(fd)
                 st = os.fstat(fd)
                 try:
                     current = os.stat(path).st_ino == st.st_ino
@@ -88,6 +108,9 @@ def _entry(line: str) -> LogEntry | None:
 
 
 def _read_at(fd: int, size: int, offset: int) -> bytes:
+    if WINDOWS:  # no pread; the descriptor is this call's own
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.read(fd, size)
     return os.pread(fd, size, offset)
 
 

@@ -23,6 +23,19 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest
 
+  # The user's side (upstreams, drivers, local entrance, doctor) on Windows (design §15): the
+  # whole suite, with tests of POSIX-only behaviour (the hub, the connector, modes, the
+  # `/usr/bin/env` prefix) skipped by their `posix` marker.
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2   # v10.3.3
+        with:
+          version: "0.10.8"
+      - run: uv sync --all-extras --frozen --python 3.12
+      - run: uv run pytest
+
   # Users install the release wheel by URL (design §13, §14 L2, A3): build it, install it alone
   # with the `serve`, `connect` and `hub` extras in a clean environment and run scripts/smoke.py
   # there (a fake upstream on loopback; `liteaicli serve`, then `hub serve` + `connect` as

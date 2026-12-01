@@ -64,6 +64,8 @@ from lite_aicli.protocol import (
 )
 from tests.layer_fakes import Env, Feed, body, config
 
+pytestmark = pytest.mark.posix  # the hub and connector run on POSIX only (design §15)
+
 PING_S = 5
 PATH = "/v1/chat/completions"
 JSON = (("content-type", "application/json"),)

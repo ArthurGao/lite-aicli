@@ -43,6 +43,8 @@ from lite_aicli.upstreams.errors import (
 from lite_aicli.upstreams.log import read_tail
 from tests.layer_fakes import SSE, Env, Feed, GatedFeed, body, config, drain
 
+pytestmark = pytest.mark.posix  # the hub and connector run on POSIX only (design §15)
+
 PATH = "/v1/chat/completions"
 JSON = (("content-type", "application/json"),)
 

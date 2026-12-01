@@ -13,7 +13,7 @@ next write, once `expires` (a POSIX time from the store's clock) has passed or l
 
 from __future__ import annotations
 
-import fcntl
+import contextlib
 import json
 import logging
 import math
@@ -23,6 +23,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+from lite_aicli.common import fsync_dir, locked_file
 
 _log = logging.getLogger(__name__)
 
@@ -271,9 +273,9 @@ class UsageStore:
             self._save(state)
         return DayUsage(date, *state.days[date])
 
-    def _locked(self, *, shared: bool = False) -> _FileLock:
+    def _locked(self, *, shared: bool = False) -> contextlib.AbstractContextManager[int]:
         ensure_private_dir(self._dir)
-        return _FileLock(self._lock_path, shared=shared)
+        return locked_file(self._lock_path, shared=shared)
 
     def _read(self) -> _State:
         """Load under the exclusive lock; an unreadable file is moved aside and counts as empty."""
@@ -336,11 +338,7 @@ class UsageStore:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
-        dir_fd = os.open(self._dir, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_dir(self._dir)
 
 
 def _ttl(ttl_s: float) -> float:
@@ -357,26 +355,3 @@ def _check(**values: object) -> None:
     for name, value in values.items():
         if type(value) is not int or value < 0:
             raise ValueError(f"{name} must be a non-negative int")
-
-
-class _FileLock:
-    def __init__(self, path: Path, *, shared: bool = False) -> None:
-        self._path = path
-        self._op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        self._fd = -1
-
-    def __enter__(self) -> None:
-        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            os.fchmod(fd, 0o600)  # the umask may have narrowed the creation mode
-            fcntl.flock(fd, self._op)
-        except BaseException:
-            os.close(fd)
-            raise
-        self._fd = fd
-
-    def __exit__(self, *exc: object) -> None:
-        try:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-        finally:
-            os.close(self._fd)

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from lite_aicli.common import O_NOFOLLOW, O_NONBLOCK, restrict_to_owner
 from lite_aicli.upstreams.usage import ensure_private_dir, pid_alive
 
 FILE_NAME = "connector.json"
@@ -105,7 +106,7 @@ class ConnectorState:
         fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=f".{FILE_NAME}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as fh:
-                os.fchmod(fh.fileno(), 0o600)
+                restrict_to_owner(fh.fileno())
                 fh.write(raw)
             os.replace(tmp, self.path)
         except BaseException:
@@ -122,7 +123,7 @@ def status_line(state_dir: Path, alive: Callable[[int], bool] = pid_alive) -> st
     """The `connector:` line of `liteaicli status`: not running when there is no file, its
     process is gone, or it stopped; a file that cannot be read says so."""
     try:
-        fd = os.open(state_dir / FILE_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(state_dir / FILE_NAME, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     except FileNotFoundError:
         return "connector: not running"
     except OSError as exc:

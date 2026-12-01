@@ -456,7 +456,9 @@ A plain model call means, for every driver:
   a real child process through the driver's command prefix and asserts its environment. For Claude the SDK
   builds the child's environment itself and cannot delete a variable, so the driver starts the CLI through
   `env -u …` by subclassing the SDK's subprocess transport: private SDK API, pinned by a test against the
-  locked version, and POSIX only (§15, Windows). The SDK's own `env` option could put a name back after that,
+  locked version. Windows has no `env`: there the same transport drops the names from the environment the SDK
+  passes to its spawn call (a stand-in for `anyio` inside the SDK's transport module that filters `env` only
+  during that transport's own `connect()`; W1, pinned the same way). The SDK's own `env` option could put a name back after that,
   so the driver refuses to run when it carries one.
 - **A second lock on billing, failing closed.** The CLI reports how it authenticated (for Claude:
   `apiKeySource` in its first message). Only the value that means "no API key in use" (`none`: a claude.ai
@@ -1304,5 +1306,8 @@ Codex, re-run every check); lite-aicli itself is unchanged, host A pins the v0.2
    Copilot → `copilot`). Not known yet.
 7. Settled 2026-11-29: the repository is public (§0), so friends install the release wheel by its URL
    (`uv tool install <release URL>`).
-8. **Windows**: nothing here is macOS-specific on purpose, but only macOS and Linux are tested until a friend
-   needs Windows.
+8. Settled 2026-12-01 (W1, host A's client edition needs it): **the user's side runs on Windows** — upstreams,
+   drivers, the local entrance, the doctor — tested on a Windows runner in CI. File locks use `msvcrt` there
+   (one byte far past the content, so readers are never blocked); modes and `O_NOFOLLOW` have no Windows
+   meaning (a file under the user's profile is private by its ACL); the log rotates under a lock file beside it.
+   The hub and the connector stay POSIX only (`posix` test marker).

@@ -30,6 +30,8 @@ from lite_aicli.hub.tokens import (
 )
 from lite_aicli.upstreams import layer
 
+pytestmark = pytest.mark.posix  # the hub and connector run on POSIX only (design §15)
+
 T0 = datetime(2026, 11, 30, 9, 0, 0, tzinfo=UTC)
 runner = CliRunner()
 

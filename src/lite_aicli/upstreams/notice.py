@@ -12,6 +12,7 @@ import os
 from datetime import date
 from pathlib import Path
 
+from lite_aicli.common import O_NOFOLLOW, restrict_to_owner
 from lite_aicli.upstreams.errors import ConfigError
 from lite_aicli.upstreams.usage import ensure_private_dir
 
@@ -45,10 +46,10 @@ def accept(state_dir: Path, today: date) -> Path:
     path = notice_path(state_dir)
     tmp = state_dir / f".{FILE_NAME}.{os.getpid()}.tmp"
     data = f"version {NOTICE_VERSION}\naccepted {today.isoformat()}\n".encode()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW, 0o600)
     try:
         try:
-            os.fchmod(fd, 0o600)  # a leftover temporary file may carry another mode
+            restrict_to_owner(fd)  # a leftover temporary file may carry another mode
             os.write(fd, data)
             os.fsync(fd)
         finally:

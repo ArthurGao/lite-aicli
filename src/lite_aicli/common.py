@@ -1,14 +1,19 @@
 """Helpers every layer may use that are not about the wire (standard library only; imports nothing
 from the package): ASGI plumbing, the OpenAI error body, the loopback bind check, the async race
-and logging filters. Status mapping and limits stay with each server.
+and logging filters, and the file primitives that differ on Windows. Status mapping and limits stay
+with each server.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable, MutableMapping
+import os
+import stat
+from collections.abc import Awaitable, Callable, Iterable, Iterator, MutableMapping
+from pathlib import Path
 from typing import Any, Protocol
 
 Scope = MutableMapping[str, Any]
@@ -135,3 +140,91 @@ def add_filter_once(logger: logging.Logger, log_filter: logging.Filter) -> None:
     a filter it holds, checked in CPython 3.12). A logger's filters survive uvicorn's dictConfig
     (it replaces handlers and adds filters only)."""
     logger.addFilter(log_filter)
+
+
+# ---- files on every platform ------------------------------------------------------------------
+# Windows has no fcntl, no O_NOFOLLOW / O_NONBLOCK, no fchmod (before 3.13) and no POSIX modes:
+# a file under the user's profile is private by its ACL. The user's side (upstreams, drivers, local
+# entrance, doctor) runs there; the hub runs on a POSIX host and keeps its own checks.
+
+WINDOWS = os.name == "nt"
+O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
+# msvcrt locks a byte range, and a locked range cannot be read through another handle: lock one
+# byte far past any content, so readers of the file itself are never blocked.
+_WIN_LOCK_OFFSET = 0x7FFFFFFF
+
+
+def restrict_to_owner(fd: int) -> None:
+    """Mode 600 on POSIX (the umask or a leftover file may carry another); nothing on Windows."""
+    if not WINDOWS:
+        os.fchmod(fd, 0o600)
+
+
+def open_to_others(mode: int) -> bool:
+    """Whether a file's mode lets anyone but its owner in (never on Windows: no POSIX modes)."""
+    return not WINDOWS and bool(stat.S_IMODE(mode) & 0o077)
+
+
+def owned_by_me(st: os.stat_result) -> bool:
+    """Whether this user owns the file (always on Windows, where st_uid means nothing)."""
+    return WINDOWS or st.st_uid == os.getuid()
+
+
+def lock_fd(fd: int, *, shared: bool = False) -> None:
+    """Block until `fd` is locked (shared where the platform has it; exclusive on Windows)."""
+    if WINDOWS:
+        import msvcrt  # type: ignore[import-not-found, unused-ignore]
+
+        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+        while True:  # LK_LOCK retries for about 10 s, then raises: keep waiting, like flock
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined, unused-ignore]
+                return
+            except OSError:
+                continue
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+
+
+def unlock_fd(fd: int) -> None:
+    if WINDOWS:
+        import msvcrt  # type: ignore[import-not-found, unused-ignore]
+
+        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined, unused-ignore]
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def locked_file(path: Path, *, shared: bool = False) -> Iterator[int]:
+    """`path` opened (created mode 600) and locked for the block; closed and unlocked after."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        restrict_to_owner(fd)
+        lock_fd(fd, shared=shared)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        yield fd
+    finally:
+        try:
+            unlock_fd(fd)
+        finally:
+            os.close(fd)
+
+
+def fsync_dir(path: Path) -> None:
+    """Make a rename in `path` durable (POSIX; Windows cannot open a directory for fsync)."""
+    if WINDOWS:
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

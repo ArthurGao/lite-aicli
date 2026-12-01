@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from lite_aicli.common import race, retrieve
+from lite_aicli.common import O_NOFOLLOW, open_to_others, race, retrieve
 from lite_aicli.connector.session import Session
 from lite_aicli.protocol import (
     CLOSE_BAD_TOKEN,
@@ -153,14 +153,14 @@ def read_token(config: Config, environ: Mapping[str, str]) -> str:
         return token
     path = Path(config.token_file).expanduser()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)
     except OSError as exc:
         raise ConfigError(
             f"cannot read token_file {path}: {exc.strerror or type(exc).__name__}", key="token_file"
         ) from None
     try:
         mode = stat.S_IMODE(os.fstat(fd).st_mode)
-        if mode & 0o077:
+        if open_to_others(mode):
             raise ConfigError(
                 f"token_file {path} must have mode 600 (it has {mode:o})", key="token_file"
             )
