@@ -406,6 +406,9 @@ def test_the_childs_stderr_is_never_echoed(
         "[" + "0," * 500_000 + "0]",
         " " * 70_000 + "{}",
     ],
+    # Short ids: pytest puts the test id in PYTEST_CURRENT_TEST, and a Windows environment
+    # variable holds at most 32767 characters.
+    ids=["deep-30k", "deep-100k", "long-list", "padded"],
 )
 def test_a_hostile_status_output_fails_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_found: None, out: str
