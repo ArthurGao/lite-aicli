@@ -377,6 +377,7 @@ def test_connect_reads_a_mode_600_token_file(
     assert [c["token"] for c in connector.calls] == ["file-tok"]
 
 
+@pytest.mark.posix  # the connector runs on POSIX only
 @pytest.mark.parametrize("code", [3, 4, 5])
 def test_connect_exits_with_the_connectors_code(
     state: Path,

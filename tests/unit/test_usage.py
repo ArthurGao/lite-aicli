@@ -424,6 +424,7 @@ def test_a_reservation_of_a_dead_process_is_ignored(
 @pytest.mark.parametrize(
     ("error", "alive"), [(None, True), (ProcessLookupError, False), (PermissionError, True)]
 )
+@pytest.mark.posix  # Windows asks the OS instead (test_pid_alive_on_windows_never_signals)
 def test_pid_alive_probes_with_signal_zero(
     monkeypatch: pytest.MonkeyPatch, error: type[OSError] | None, alive: bool
 ) -> None:
@@ -525,6 +526,7 @@ def test_two_stores_racing_reserve_never_pass_the_limit(tmp_path: Path) -> None:
     assert stores[0].reserved_tokens() == 100
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("error", [OverflowError, ValueError])
 def test_pid_alive_is_false_for_a_pid_the_os_cannot_take(
     monkeypatch: pytest.MonkeyPatch, error: type[Exception]
@@ -611,3 +613,37 @@ def test_a_ttl_longer_than_the_bound_is_clamped(tmp_path: Path) -> None:
     entry = _file(tmp_path)["reservations"]["a"]
     assert entry["expires"] == at(29).timestamp() + usage.MAX_RESERVATION_S
     assert store.reserved_tokens() == 1  # its own entry is never implausible
+
+
+def test_pid_alive_on_windows_never_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On Windows os.kill(pid, 0) is not a probe: signal 0 is CTRL_C_EVENT, sent to every process
+    # on the console (it interrupted the test run itself). There the OS is asked instead.
+    from lite_aicli.upstreams import usage
+
+    def no_signal(pid: int, sig: int) -> None:
+        raise AssertionError("os.kill must not be used on Windows")
+
+    asked: list[int] = []
+
+    def ask(pid: int) -> bool:
+        asked.append(pid)
+        return True
+
+    monkeypatch.setattr(usage, "WINDOWS", True)
+    monkeypatch.setattr(os, "kill", no_signal)
+    monkeypatch.setattr(usage, "_windows_pid_alive", ask)
+
+    assert usage.pid_alive(4242) is True
+    assert asked == [4242]
+
+
+def test_pid_alive_finds_this_process_and_not_a_finished_one() -> None:
+    import subprocess
+    import sys
+
+    from lite_aicli.upstreams.usage import pid_alive
+
+    done = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                          capture_output=True, text=True, check=True)  # fmt: skip
+    assert pid_alive(os.getpid()) is True
+    assert pid_alive(int(done.stdout)) is False

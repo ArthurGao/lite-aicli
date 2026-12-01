@@ -31,6 +31,7 @@ def read(state: Path) -> dict[str, object]:
     return data
 
 
+@pytest.mark.posix  # file modes
 def test_each_transition_rewrites_the_file_with_mode_600_and_no_credential(tmp_path: Path) -> None:
     state = tmp_path / "state"
     clock = Clock()
