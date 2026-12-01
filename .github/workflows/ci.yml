@@ -34,7 +34,7 @@ jobs:
         with:
           version: "0.10.8"
       - run: uv sync --all-extras --frozen --python 3.12
-      - run: uv run pytest
+      - run: uv run pytest --full-trace
 
   # Users install the release wheel by URL (design §13, §14 L2, A3): build it, install it alone
   # with the `serve`, `connect` and `hub` extras in a clean environment and run scripts/smoke.py

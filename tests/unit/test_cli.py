@@ -249,6 +249,7 @@ def test_doctor_turns_an_expected_error_into_a_message_and_exit_1(
     assert result.stderr == "liteaicli: Permission denied\n"
 
 
+@pytest.mark.posix  # file modes (and a Windows path is no TOML basic string)
 def test_doctor_checks_the_state_dir_the_layer_names_at_run_time(
     unaccepted: Path, cfg: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -363,6 +364,7 @@ def test_connect_records_its_state_in_the_state_dir(
     assert seen == [state]
 
 
+@pytest.mark.posix  # file modes (and a Windows path is no TOML basic string)
 def test_connect_reads_a_mode_600_token_file(
     state: Path, tmp_path: Path, connector: ConnectRecorder
 ) -> None:
@@ -399,6 +401,7 @@ def test_connect_without_a_hub_is_a_usage_error(
     assert connector.calls == []
 
 
+@pytest.mark.posix  # file modes (and a Windows path is no TOML basic string)
 def test_connect_refuses_a_token_file_others_can_read(
     state: Path, tmp_path: Path, connector: ConnectRecorder
 ) -> None:
