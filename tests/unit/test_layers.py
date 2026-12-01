@@ -136,12 +136,13 @@ def test_the_cli_and_doctor_load_neither_the_sdk_nor_the_server() -> None:
 
 
 def test_the_protocol_package_loads_nothing_third_party_or_from_the_package() -> None:
-    code = (
+    code = (  # modules loaded at interpreter start (pywin32 on Windows) are not the package's
+        "import sys; base = set(sys.modules);"
         "import lite_aicli.protocol, sys;"
         "std = set(sys.stdlib_module_names);"
         "print(sorted(m for m in sys.modules if m.startswith('lite_aicli') and "
         "not m.startswith('lite_aicli.protocol') and m != 'lite_aicli'));"
-        "print(sorted(m for m in sys.modules if m.split('.')[0] not in std "
+        "print(sorted(m for m in sys.modules if m.split('.')[0] not in std and m not in base "
         "and not m.startswith(('lite_aicli', '_')) and m != 'lite_aicli'))"
     )
     first, second = _run(code).splitlines()
@@ -240,12 +241,13 @@ def test_the_hub_package_loads_neither_the_facade_nor_the_app_until_asked() -> N
 
 
 def test_common_loads_nothing_third_party_or_from_the_package() -> None:
-    code = (
+    code = (  # modules loaded at interpreter start (pywin32 on Windows) are not the package's
+        "import sys; base = set(sys.modules);"
         "import lite_aicli.common, sys;"
         "std = set(sys.stdlib_module_names);"
         "print(sorted(m for m in sys.modules if m.startswith('lite_aicli.') "
         "and m != 'lite_aicli.common'));"
-        "print(sorted(m for m in sys.modules if m.split('.')[0] not in std "
+        "print(sorted(m for m in sys.modules if m.split('.')[0] not in std and m not in base "
         "and not m.startswith(('lite_aicli', '_'))))"
     )
     first, second = _run(code).splitlines()

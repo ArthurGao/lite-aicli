@@ -69,3 +69,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.get_closest_marker("posix") is not None:
             item.add_marker(skip)
+
+
+def pytest_make_parametrize_id(config: pytest.Config, val: object, argname: str) -> str | None:
+    """Short ids for long parameters: pytest puts the test id in PYTEST_CURRENT_TEST, and a
+    Windows environment variable holds at most 32767 characters."""
+    text = val.decode("latin-1") if isinstance(val, bytes) else val
+    if isinstance(text, str) and len(text) > 40:
+        return f"{argname}-{len(text)}chars-{abs(hash(text)) % 10_000:04d}"
+    return None

@@ -120,6 +120,7 @@ def test_corrupt_file_is_moved_aside_and_warned_once(
     assert content not in caplog.records[0].getMessage()
 
 
+@pytest.mark.posix  # file modes
 def test_state_dir_and_files_are_private(tmp_path: Path) -> None:
     state = tmp_path / "state"
     UsageStore(state, Clock(at(29))).add(requests=1)
@@ -178,6 +179,7 @@ def test_add_rejects_bad_deltas_and_leaves_the_file_untouched(
     assert not [p for p in tmp_path.iterdir() if "corrupt" in p.name]
 
 
+@pytest.mark.posix  # file modes
 def test_save_fsyncs_the_temp_file_and_the_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -232,6 +234,7 @@ def test_lock_fd_is_closed_when_flock_fails(
     assert lock_fds and lock_fds[0] in closed
 
 
+@pytest.mark.posix  # file modes
 def test_modes_hold_under_a_strict_umask(tmp_path: Path) -> None:
     old = os.umask(0o277)
     try:

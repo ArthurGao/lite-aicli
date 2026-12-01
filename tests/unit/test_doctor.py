@@ -114,6 +114,7 @@ def test_a_missing_config_fails(tmp_path: Path) -> None:
     assert "cannot read configuration file" in checks[0].detail
 
 
+@pytest.mark.posix  # file modes
 def test_loose_modes_warn(tmp_path: Path) -> None:
     cfg = write_config(tmp_path, HTTP_TOML, mode=0o644)
     checks = by_name(
@@ -125,6 +126,7 @@ def test_loose_modes_warn(tmp_path: Path) -> None:
     assert checks["state dir mode"].detail == "mode is 755, expected 700"
 
 
+@pytest.mark.posix  # file modes
 def test_a_state_dir_not_made_yet_is_ok(tmp_path: Path) -> None:
     cfg = write_config(tmp_path, HTTP_TOML)
     checks = by_name(

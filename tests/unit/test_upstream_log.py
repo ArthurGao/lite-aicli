@@ -47,6 +47,7 @@ def test_bodies_are_written_only_with_log_bodies(tmp_path: Path) -> None:
     assert (got["request"], got["reply"], got["error"]) == ("hi", "yo", "boom")
 
 
+@pytest.mark.posix  # file modes
 def test_modes_and_lazy_creation(tmp_path: Path) -> None:
     state = tmp_path / "state"
     log = UsageLog(state)
@@ -88,6 +89,7 @@ def test_write_loops_over_short_writes(tmp_path: Path, monkeypatch: pytest.Monke
     assert [e.status for e in read_tail(tmp_path, 5)] == [203]
 
 
+@pytest.mark.posix  # file modes
 def test_log_file_mode_holds_under_a_strict_umask(tmp_path: Path) -> None:
     old = os.umask(0o277)
     try:
@@ -113,6 +115,7 @@ def _statuses(path: Path) -> list[int]:
     return [json.loads(line)["status"] for line in path.read_text().splitlines()]
 
 
+@pytest.mark.posix  # file modes
 def test_the_log_rotates_to_dot_one_once_it_passes_its_size(tmp_path: Path) -> None:
     from lite_aicli.upstreams import log as log_module
 
@@ -207,3 +210,26 @@ def test_read_tail_joins_the_blocks_once(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(log_module, "_join", counting)
     assert [e.status for e in read_tail(tmp_path, 5)] == [215, 216, 217, 218, 219]
     assert len(joins) == 1 and joins[0] > 10  # many blocks, one join
+
+
+def test_the_windows_path_appends_and_rotates_the_same_way(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows cannot rename an open file: there writers serialize on a lock file beside the log
+    # and rotate with the file closed. Forced here so every platform runs that path.
+    from lite_aicli.upstreams import log as log_module
+
+    monkeypatch.setattr(log_module, "WINDOWS", True)
+    log = UsageLog(tmp_path, max_bytes=400)
+    line_size = len(json.dumps(entry().__dict__, ensure_ascii=False)) + 1
+    per_file = 400 // line_size + 1
+    for i in range(per_file):
+        log.write(entry(status=200 + i))
+    assert not (tmp_path / "log.jsonl.1").exists()
+    log.write(entry(status=300))
+
+    old = (tmp_path / "log.jsonl.1").read_text().splitlines()
+    assert [json.loads(line)["status"] for line in old] == [200 + i for i in range(per_file)]
+    assert _statuses(tmp_path / "log.jsonl") == [300]
+    assert [e.status for e in read_tail(tmp_path, 2)] == [200 + per_file - 1, 300]
+    assert (tmp_path / "log.jsonl.lock").exists()
