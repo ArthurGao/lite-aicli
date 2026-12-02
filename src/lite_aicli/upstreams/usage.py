@@ -13,7 +13,7 @@ next write, once `expires` (a POSIX time from the store's clock) has passed or l
 
 from __future__ import annotations
 
-import fcntl
+import contextlib
 import json
 import logging
 import math
@@ -23,6 +23,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+from lite_aicli.common import WINDOWS, fsync_dir, locked_file
 
 _log = logging.getLogger(__name__)
 
@@ -58,7 +60,10 @@ MAX_RESERVED_TOKENS = 10**12
 
 def pid_alive(pid: int) -> bool:
     """Whether process `pid` exists; one we may not signal still exists, and a pid the OS cannot
-    take (OverflowError, ValueError) does not."""
+    take (OverflowError, ValueError) does not. On Windows the OS is asked: os.kill(pid, 0) there
+    sends CTRL_C_EVENT to every process on the console."""
+    if WINDOWS:
+        return _windows_pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -80,6 +85,25 @@ def ensure_private_dir(path: Path) -> None:
     except FileExistsError:
         return
     path.chmod(0o700)
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    import ctypes
+
+    process_query_limited_information, still_active = 0x1000, 259
+    if not 0 < pid < 2**32:
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined, unused-ignore]
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:  # gone, or not ours to open: access denied (5) still means it exists
+        return bool(ctypes.get_last_error() == 5)  # type: ignore[attr-defined, unused-ignore]
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 class _Corrupt(Exception):
@@ -271,9 +295,9 @@ class UsageStore:
             self._save(state)
         return DayUsage(date, *state.days[date])
 
-    def _locked(self, *, shared: bool = False) -> _FileLock:
+    def _locked(self, *, shared: bool = False) -> contextlib.AbstractContextManager[int]:
         ensure_private_dir(self._dir)
-        return _FileLock(self._lock_path, shared=shared)
+        return locked_file(self._lock_path, shared=shared)
 
     def _read(self) -> _State:
         """Load under the exclusive lock; an unreadable file is moved aside and counts as empty."""
@@ -336,11 +360,7 @@ class UsageStore:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
-        dir_fd = os.open(self._dir, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_dir(self._dir)
 
 
 def _ttl(ttl_s: float) -> float:
@@ -357,26 +377,3 @@ def _check(**values: object) -> None:
     for name, value in values.items():
         if type(value) is not int or value < 0:
             raise ValueError(f"{name} must be a non-negative int")
-
-
-class _FileLock:
-    def __init__(self, path: Path, *, shared: bool = False) -> None:
-        self._path = path
-        self._op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        self._fd = -1
-
-    def __enter__(self) -> None:
-        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            os.fchmod(fd, 0o600)  # the umask may have narrowed the creation mode
-            fcntl.flock(fd, self._op)
-        except BaseException:
-            os.close(fd)
-            raise
-        self._fd = fd
-
-    def __exit__(self, *exc: object) -> None:
-        try:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-        finally:
-            os.close(self._fd)

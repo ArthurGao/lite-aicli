@@ -278,6 +278,7 @@ async def test_the_default_transport_is_the_scrubbing_one() -> None:
     assert type(fq.transport) is ScrubbedEnvTransport
 
 
+@pytest.mark.posix
 def test_the_command_unsets_the_three_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_prefixed(monkeypatch)
     # verified: claude-agent-sdk 0.2.174 - _build_command needs a resolved CLI path (it raises
@@ -311,6 +312,7 @@ def _clear_prefixed(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(name)
 
 
+@pytest.mark.posix
 def test_the_command_unsets_every_claude_variable_but_the_sign_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -347,6 +349,7 @@ def test_the_command_unsets_every_claude_variable_but_the_sign_in(
     ]  # fmt: skip
 
 
+@pytest.mark.posix
 def test_the_command_also_unsets_every_provider_switch_and_anthropic_variable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -377,6 +380,7 @@ def test_the_command_also_unsets_every_provider_switch_and_anthropic_variable(
     ]
 
 
+@pytest.mark.posix
 def test_the_three_names_are_unset_once_even_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_prefixed(monkeypatch)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
@@ -416,6 +420,7 @@ def test_options_env_without_a_scrubbed_name_is_accepted() -> None:
     assert "/fake/claude" in ScrubbedEnvTransport("p", options)._build_command()
 
 
+@pytest.mark.posix
 def test_the_env_prefix_really_drops_the_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     # The production prefix (everything before the CLI path) in front of a harmless command that
     # prints its environment: the CLI would get exactly that environment. POSIX only (design
@@ -1217,3 +1222,59 @@ def test_scrubbed_env_is_what_the_childs_environment_keeps() -> None:
         "CLAUDE_CONFIG_DIR": "/c",
     }
     assert "ANTHROPIC_API_KEY" in environ  # the input is not changed
+
+
+@pytest.mark.posix
+async def test_on_windows_the_spawn_itself_drops_the_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Windows has no /usr/bin/env: there the transport removes the names from the environment the
+    # SDK hands to its spawn call (claude-agent-sdk 0.2.174: anyio.open_process(cmd, env=...)).
+    import anyio
+
+    from lite_aicli.drivers.claude import runner
+
+    _clear_prefixed(monkeypatch)
+    monkeypatch.setattr(runner, "ENV_PREFIX", False)  # what Windows uses
+    for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_FOO", "CLAUDECODE"):
+        monkeypatch.setenv(name, "should-not-leak")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "subscription")
+    monkeypatch.setenv("LITEAICLI_TEST_MARKER", "kept")
+    spawned: list[tuple[list[str], dict[str, str]]] = []
+
+    class Spawned(Exception):
+        pass
+
+    async def record(cmd: list[str], **kwargs: Any) -> None:
+        spawned.append((list(cmd), dict(kwargs["env"])))
+        raise Spawned
+
+    monkeypatch.setattr(anyio, "open_process", record)
+    transport = ScrubbedEnvTransport("p", ClaudeAgentOptions(cli_path="/fake/claude"))
+    with pytest.raises(Exception):  # noqa: B017 - the SDK may wrap the sentinel
+        await transport.connect()
+
+    [(cmd, env)] = spawned
+    assert cmd[0] == "/fake/claude"
+    assert "should-not-leak" not in env.values()
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "subscription"
+    assert env["LITEAICLI_TEST_MARKER"] == "kept"
+
+
+async def test_the_spawn_scrub_touches_no_other_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The proxy only acts inside a transport's own connect(): any other spawn through the same
+    # module keeps its environment.
+    import anyio
+    from claude_agent_sdk._internal.transport import subprocess_cli
+
+    from lite_aicli.drivers.claude import runner  # noqa: F401 - installs the proxy
+
+    seen: list[dict[str, str]] = []
+
+    async def record(cmd: list[str], **kwargs: Any) -> None:
+        seen.append(dict(kwargs["env"]))
+
+    monkeypatch.setattr(anyio, "open_process", record)
+    proxy = subprocess_cli.anyio  # type: ignore[attr-defined]
+    await proxy.open_process(["x"], env={"ANTHROPIC_API_KEY": "k"})
+    assert seen == [{"ANTHROPIC_API_KEY": "k"}]

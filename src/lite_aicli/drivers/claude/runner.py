@@ -24,6 +24,7 @@ CLI 2.1.310):
   stream events; text deltas are passed on as TextDelta.
 """
 
+import contextvars
 import os
 import re
 import shutil
@@ -60,6 +61,7 @@ from claude_agent_sdk import (
 from claude_agent_sdk import query as sdk_query
 
 # verified: claude-agent-sdk 0.2.174 (private module; SubprocessCLITransport(prompt, options))
+from claude_agent_sdk._internal.transport import subprocess_cli
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from claude_agent_sdk.types import HookCallback, HookContext, HookInput, SyncHookJSONOutput
 
@@ -145,12 +147,25 @@ class ScrubbedEnvTransport(SubprocessCLITransport):
         _refuse_scrubbed_options_env(options)
         super().__init__(prompt, options)
 
+    async def connect(self) -> None:
+        if ENV_PREFIX:
+            await super().connect()
+            return
+        # Windows: no /usr/bin/env, so the spawn call itself drops the names (see _ScrubbingAnyio).
+        token = _SCRUB_SPAWN.set(True)
+        try:
+            await super().connect()
+        finally:
+            _SCRUB_SPAWN.reset(token)
+
     def _build_command(self) -> list[str]:  # verified: claude-agent-sdk 0.2.174
         # verified: claude-agent-sdk 0.2.174 - connect() builds the command first, then spawns it
         # with os.environ + options.env; `env -u` acts on that merged environment, but its list is
         # read from os.environ here, so a scrubbed name arriving only through options.env would
         # pass. The runner never sets options.env: anything that does is a programming error.
         _refuse_scrubbed_options_env(self._options)
+        if not ENV_PREFIX:  # Windows: the spawn itself drops the names (connect)
+            return super()._build_command()
         present = sorted(
             n for n in os.environ if _scrubbed(n) and n not in SCRUBBED_ENV and "=" not in n
         )
@@ -161,6 +176,32 @@ class ScrubbedEnvTransport(SubprocessCLITransport):
         # The SDK probes `claude -v` before every spawn, without the env scrub above and inside
         # our concurrency slot. It runs its own bundled, version-matched CLI, so skip the probe.
         return None
+
+
+# POSIX starts the CLI through `/usr/bin/env -u …`; Windows has no such program, so there the
+# environment the SDK passes to its spawn call is filtered instead (design §5.4, §15 Windows).
+ENV_PREFIX = os.name != "nt"
+_SCRUB_SPAWN: contextvars.ContextVar[bool] = contextvars.ContextVar("liteaicli_scrub_spawn")
+
+
+class _ScrubbingAnyio:
+    """Stands in for `anyio` inside the SDK's transport module (verified: claude-agent-sdk 0.2.174
+    spawns with `anyio.open_process(cmd, ..., env=process_env)` in connect()). Inside a
+    ScrubbedEnvTransport.connect() on Windows it drops the scrubbed names from `env`; every other
+    use, and every other attribute, is anyio's own."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(anyio, name)
+
+    async def open_process(self, *args: Any, **kwargs: Any) -> Any:
+        if _SCRUB_SPAWN.get(False) and kwargs.get("env") is not None:
+            kwargs["env"] = scrubbed_env(kwargs["env"])
+        return await anyio.open_process(*args, **kwargs)
+
+
+# Once, also when this module is reloaded in tests (the SDK module keeps the first proxy).
+if not isinstance(getattr(subprocess_cli, "anyio", None), _ScrubbingAnyio):
+    setattr(subprocess_cli, "anyio", _ScrubbingAnyio())  # noqa: B010 - a private, untyped slot
 
 
 def scrubbed_env(environ: Mapping[str, str]) -> dict[str, str]:

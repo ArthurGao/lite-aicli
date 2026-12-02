@@ -30,6 +30,8 @@ from lite_aicli.hub.tokens import (
 )
 from lite_aicli.upstreams import layer
 
+pytestmark = pytest.mark.posix  # the hub and connector run on POSIX only (design §15)
+
 T0 = datetime(2026, 11, 30, 9, 0, 0, tzinfo=UTC)
 runner = CliRunner()
 
@@ -550,7 +552,9 @@ def test_create_prints_the_id_of_the_token_it_made_without_a_second_lookup(
     assert err.startswith(f"liteaicli: created token {_sha(out.strip())[:8]} for account alice;")
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.skipif(
+    os.name != "nt" and os.geteuid() == 0, reason="root ignores directory permissions"
+)
 def test_an_os_error_names_the_path(path: Path) -> None:
     path.parent.mkdir(mode=0o700)
     path.parent.chmod(0o500)

@@ -26,6 +26,8 @@ from lite_aicli.upstreams.log import read_tail
 from tests.layer_fakes import SSE, Env, Feed, config
 from tests.serve_helpers import serve_on_loopback
 
+pytestmark = pytest.mark.posix  # the hub and connector run on POSIX only (design §15)
+
 FACADE_KEY = "e2e-facade-key-" + "k" * 32
 MESSAGES: list[Any] = [{"role": "user", "content": "hi"}]
 TOOLS: list[Any] = [

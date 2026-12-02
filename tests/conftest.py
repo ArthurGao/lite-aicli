@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
+import zlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -57,3 +59,24 @@ def _loopback_only() -> Iterator[None]:
         yield
     finally:
         socket.socket.connect = real_connect  # type: ignore[method-assign]
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    # The hub and the connector run on POSIX only (design §15 Windows); modes, signals and the
+    # `/usr/bin/env` prefix have no Windows meaning. Windows has its own tests of what it does.
+    if os.name != "nt":
+        return
+    skip = pytest.mark.skip(reason="POSIX behaviour (design §15 Windows)")
+    for item in items:
+        if item.get_closest_marker("posix") is not None:
+            item.add_marker(skip)
+
+
+def pytest_make_parametrize_id(config: pytest.Config, val: object, argname: str) -> str | None:
+    """Short ids for long parameters: pytest puts the test id in PYTEST_CURRENT_TEST, and a
+    Windows environment variable holds at most 32767 characters."""
+    text = val.decode("latin-1") if isinstance(val, bytes) else val
+    if isinstance(text, str) and len(text) > 40:
+        # crc32, not hash(): the same id on every run (--lf, ids in CI logs)
+        return f"{argname}-{len(text)}chars-{zlib.crc32(text.encode()) % 10_000:04d}"
+    return None

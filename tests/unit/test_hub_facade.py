@@ -53,6 +53,8 @@ from lite_aicli.protocol import (
 )
 from lite_aicli.upstreams import layer
 
+pytestmark = pytest.mark.posix  # the hub and connector run on POSIX only (design §15)
+
 KEY = "k" * 40
 CHAT = "/v1/chat/completions"
 INJECTED = "INJECTED"

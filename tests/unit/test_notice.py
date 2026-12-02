@@ -14,6 +14,7 @@ from lite_aicli.upstreams.errors import ConfigError
 DAY = date(2026, 11, 30)
 
 
+@pytest.mark.posix  # file modes
 def test_accept_records_the_version_and_the_date_in_a_mode_600_file(tmp_path: Path) -> None:
     state = tmp_path / "state"
     path = notice.accept(state, DAY)
@@ -25,6 +26,7 @@ def test_accept_records_the_version_and_the_date_in_a_mode_600_file(tmp_path: Pa
     assert [p.name for p in state.iterdir()] == ["accepted-notice"]  # no temporary file left
 
 
+@pytest.mark.posix  # file modes
 def test_accept_tightens_an_existing_file_and_overwrites_it(tmp_path: Path) -> None:
     path = tmp_path / "accepted-notice"
     path.write_text("version 0\naccepted 2020-01-01\n")

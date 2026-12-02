@@ -31,6 +31,7 @@ def read(state: Path) -> dict[str, object]:
     return data
 
 
+@pytest.mark.posix  # file modes
 def test_each_transition_rewrites_the_file_with_mode_600_and_no_credential(tmp_path: Path) -> None:
     state = tmp_path / "state"
     clock = Clock()
@@ -144,6 +145,7 @@ def test_a_file_this_version_did_not_write_is_unknown(tmp_path: Path, content: s
     )
 
 
+@pytest.mark.posix  # O_NOFOLLOW is POSIX
 def test_a_symlinked_file_is_not_followed(tmp_path: Path) -> None:
     target = tmp_path / "elsewhere.json"
     target.write_text(json.dumps({"pid": 4242, "state": "connected"}))

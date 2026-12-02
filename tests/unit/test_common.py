@@ -214,3 +214,110 @@ def test_add_filter_once_installs_each_filter_one_time() -> None:
         assert logger.filters == [first, second]
     finally:
         logger.filters.clear()
+
+
+# ---- files on every platform -------------------------------------------------------------------
+
+
+def test_the_user_side_loads_where_fcntl_does_not_exist() -> None:
+    # Windows has no fcntl: the layers a user's computer runs (upstreams, drivers, local entrance,
+    # doctor) must still import there; only the hub, which runs on a POSIX host, may need it.
+    import subprocess
+    import sys
+
+    script = """
+import sys
+class NoFcntl:  # only for lite_aicli's own imports: dependencies check sys.platform themselves
+    def find_spec(self, name, path, target=None):
+        if name != "fcntl":
+            return None
+        frame = sys._getframe(1)
+        while frame is not None:
+            name_ = frame.f_code.co_filename.replace("\\\\", "/")
+            if "/lite_aicli/" in name_:
+                raise ImportError("no fcntl here (as on Windows)")
+            if "site-packages/" in name_ and "importlib" not in name_:  # a dependency's own import
+                return None
+            frame = frame.f_back
+        return None
+sys.meta_path.insert(0, NoFcntl())
+import lite_aicli.upstreams.usage, lite_aicli.upstreams.log, lite_aicli.upstreams.notice
+import lite_aicli.upstreams.connector_state, lite_aicli.upstreams.layer, lite_aicli.local.server
+import lite_aicli.doctor, lite_aicli.drivers.claude.driver
+print("ok")
+"""
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert run.stdout.strip() == "ok"
+
+
+def test_locked_file_excludes_a_second_holder(tmp_path: Any) -> None:
+    import threading
+    import time
+
+    from lite_aicli.common import locked_file
+
+    order: list[str] = []
+    path = tmp_path / "lock"
+    with locked_file(path):
+        t = threading.Thread(target=lambda: _hold(path, order))
+        t.start()
+        time.sleep(0.2)
+        order.append("first done")
+    t.join(5)
+    assert order == ["first done", "second"]
+
+
+def _hold(path: Any, order: list[str]) -> None:
+    from lite_aicli.common import locked_file
+
+    with locked_file(path):
+        order.append("second")
+
+
+@pytest.mark.posix  # file modes
+def test_private_file_mode_on_posix(tmp_path: Any) -> None:
+    import os
+    import stat
+
+    from lite_aicli.common import restrict_to_owner
+
+    path = tmp_path / "f"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        restrict_to_owner(fd)
+    finally:
+        os.close(fd)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_windows_lock_waits_on_contention_but_not_on_a_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # msvcrt.locking(LK_LOCK) raises after about 10 s of contention (EDEADLOCK or EACCES): wait on;
+    # any other error (a bad descriptor) is raised, never retried forever.
+    import errno
+    import os
+    import sys
+    import types
+
+    attempts: list[int] = []
+    outcomes = [errno.EDEADLK, errno.EACCES, None]
+
+    def locking(fd: int, mode: int, nbytes: int) -> None:
+        attempts.append(fd)
+        code = outcomes.pop(0)
+        if code is not None:
+            raise OSError(code, "locked")
+
+    fake = types.SimpleNamespace(locking=locking, LK_LOCK=1, LK_UNLCK=0)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(common, "WINDOWS", True)
+    monkeypatch.setattr(os, "lseek", lambda fd, pos, how: 0)
+
+    common.lock_fd(7)
+    assert len(attempts) == 3
+
+    outcomes[:] = [errno.EBADF]
+    with pytest.raises(OSError):
+        common.lock_fd(7)

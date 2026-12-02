@@ -548,6 +548,7 @@ async def test_early_close_is_logged_as_closed(tmp_path: Path) -> None:
 
 
 @pytest.mark.layer_warnings  # provokes a usage failure on purpose
+@pytest.mark.posix  # chmod 500 does not stop writes on Windows
 async def test_failed_final_accounting_does_not_fail_a_delivered_reply(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -584,6 +585,7 @@ async def test_aclose_closes_every_upstream(tmp_path: Path) -> None:
     assert env.a.closed and env.b.closed
 
 
+@pytest.mark.posix  # the default state dir is under $HOME/.local on POSIX
 def test_default_build_makes_http_upstreams_and_default_state_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -919,6 +921,7 @@ async def test_framing_values_do_not_count(tmp_path: Path) -> None:
     assert env.store.today().tokens == estimate_tokens(len(raw) + 6)
 
 
+@pytest.mark.posix  # Windows' smaller stack: the test's own json.dumps recurses too deep
 async def test_deeply_nested_delta_does_not_crash_the_count(tmp_path: Path) -> None:
     nested: Any = "abc"
     for _ in range(5000):

@@ -69,4 +69,5 @@ addopts = "-m 'not live'"
 markers = [
     "layer_warnings: the test expects a WARNING from lite_aicli.upstreams.layer",
     "live: the real CLI on the owner's subscription; needs LITEAICLI_LIVE=1, run only when asked",
+    "posix: POSIX behaviour (modes, signals, /usr/bin/env, the hub and connector); skipped on Windows",
 ]

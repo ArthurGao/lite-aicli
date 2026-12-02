@@ -1,4 +1,3 @@
-import fcntl
 import json
 import logging
 import os
@@ -10,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from lite_aicli import common
 from lite_aicli.upstreams import usage
 from lite_aicli.upstreams.usage import DayUsage, ReservationSnapshot, UsageStore, estimate_tokens
 
@@ -120,6 +120,7 @@ def test_corrupt_file_is_moved_aside_and_warned_once(
     assert content not in caplog.records[0].getMessage()
 
 
+@pytest.mark.posix  # file modes
 def test_state_dir_and_files_are_private(tmp_path: Path) -> None:
     state = tmp_path / "state"
     UsageStore(state, Clock(at(29))).add(requests=1)
@@ -178,6 +179,7 @@ def test_add_rejects_bad_deltas_and_leaves_the_file_untouched(
     assert not [p for p in tmp_path.iterdir() if "corrupt" in p.name]
 
 
+@pytest.mark.posix  # file modes
 def test_save_fsyncs_the_temp_file_and_the_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -220,18 +222,19 @@ def test_lock_fd_is_closed_when_flock_fails(
         closed.append(fd)
         real_close(fd)
 
-    def boom(fd: int, op: int) -> None:
+    def boom(fd: int, *, shared: bool = False) -> None:
         raise OSError("flock failed")
 
     monkeypatch.setattr(os, "open", spy_open)
     monkeypatch.setattr(os, "close", spy_close)
-    monkeypatch.setattr(fcntl, "flock", boom)
+    monkeypatch.setattr(common, "lock_fd", boom)
     with pytest.raises(OSError, match="flock failed"):
         UsageStore(tmp_path, Clock(at(29))).add(requests=1)
     lock_fds = opened[-1:]
     assert lock_fds and lock_fds[0] in closed
 
 
+@pytest.mark.posix  # file modes
 def test_modes_hold_under_a_strict_umask(tmp_path: Path) -> None:
     old = os.umask(0o277)
     try:
@@ -285,7 +288,10 @@ def test_two_stores_racing_add_if_below_never_pass_the_limit(tmp_path: Path) -> 
     assert stores[1].today() == DayUsage("2026-11-29", 50, 0)
 
 
+@pytest.mark.posix  # Windows locks are exclusive only
 def test_today_takes_a_shared_lock_so_readers_do_not_wait_on_readers(tmp_path: Path) -> None:
+    import fcntl
+
     store = UsageStore(tmp_path, Clock(at(29)))
     store.add(requests=1, tokens=2)
     fd = os.open(tmp_path / "usage.json.lock", os.O_RDWR)
@@ -421,6 +427,7 @@ def test_a_reservation_of_a_dead_process_is_ignored(
 @pytest.mark.parametrize(
     ("error", "alive"), [(None, True), (ProcessLookupError, False), (PermissionError, True)]
 )
+@pytest.mark.posix  # Windows asks the OS instead (test_pid_alive_on_windows_never_signals)
 def test_pid_alive_probes_with_signal_zero(
     monkeypatch: pytest.MonkeyPatch, error: type[OSError] | None, alive: bool
 ) -> None:
@@ -522,6 +529,7 @@ def test_two_stores_racing_reserve_never_pass_the_limit(tmp_path: Path) -> None:
     assert stores[0].reserved_tokens() == 100
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("error", [OverflowError, ValueError])
 def test_pid_alive_is_false_for_a_pid_the_os_cannot_take(
     monkeypatch: pytest.MonkeyPatch, error: type[Exception]
@@ -608,3 +616,37 @@ def test_a_ttl_longer_than_the_bound_is_clamped(tmp_path: Path) -> None:
     entry = _file(tmp_path)["reservations"]["a"]
     assert entry["expires"] == at(29).timestamp() + usage.MAX_RESERVATION_S
     assert store.reserved_tokens() == 1  # its own entry is never implausible
+
+
+def test_pid_alive_on_windows_never_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On Windows os.kill(pid, 0) is not a probe: signal 0 is CTRL_C_EVENT, sent to every process
+    # on the console (it interrupted the test run itself). There the OS is asked instead.
+    from lite_aicli.upstreams import usage
+
+    def no_signal(pid: int, sig: int) -> None:
+        raise AssertionError("os.kill must not be used on Windows")
+
+    asked: list[int] = []
+
+    def ask(pid: int) -> bool:
+        asked.append(pid)
+        return True
+
+    monkeypatch.setattr(usage, "WINDOWS", True)
+    monkeypatch.setattr(os, "kill", no_signal)
+    monkeypatch.setattr(usage, "_windows_pid_alive", ask)
+
+    assert usage.pid_alive(4242) is True
+    assert asked == [4242]
+
+
+def test_pid_alive_finds_this_process_and_not_a_finished_one() -> None:
+    import subprocess
+    import sys
+
+    from lite_aicli.upstreams.usage import pid_alive
+
+    done = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                          capture_output=True, text=True, check=True)  # fmt: skip
+    assert pid_alive(os.getpid()) is True
+    assert pid_alive(int(done.stdout)) is False

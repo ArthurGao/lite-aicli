@@ -114,6 +114,7 @@ def test_a_missing_config_fails(tmp_path: Path) -> None:
     assert "cannot read configuration file" in checks[0].detail
 
 
+@pytest.mark.posix  # file modes
 def test_loose_modes_warn(tmp_path: Path) -> None:
     cfg = write_config(tmp_path, HTTP_TOML, mode=0o644)
     checks = by_name(
@@ -125,6 +126,7 @@ def test_loose_modes_warn(tmp_path: Path) -> None:
     assert checks["state dir mode"].detail == "mode is 755, expected 700"
 
 
+@pytest.mark.posix  # file modes
 def test_a_state_dir_not_made_yet_is_ok(tmp_path: Path) -> None:
     cfg = write_config(tmp_path, HTTP_TOML)
     checks = by_name(
@@ -406,6 +408,9 @@ def test_the_childs_stderr_is_never_echoed(
         "[" + "0," * 500_000 + "0]",
         " " * 70_000 + "{}",
     ],
+    # Short ids: pytest puts the test id in PYTEST_CURRENT_TEST, and a Windows environment
+    # variable holds at most 32767 characters.
+    ids=["deep-30k", "deep-100k", "long-list", "padded"],
 )
 def test_a_hostile_status_output_fails_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_found: None, out: str

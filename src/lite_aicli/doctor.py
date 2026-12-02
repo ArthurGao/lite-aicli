@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from lite_aicli.common import WINDOWS
 from lite_aicli.upstreams import connector_state, layer, notice
 from lite_aicli.upstreams.config import (
     CliUpstreamConfig,
@@ -50,6 +51,8 @@ class Check:
 
 
 def _mode(path: Path, expected: int, name: str, missing: str | None = None) -> Check:
+    if WINDOWS:  # no POSIX modes: a file under the user's profile is private by its ACL
+        return Check(name, "ok", "private by the user's profile (Windows)")
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except FileNotFoundError:
