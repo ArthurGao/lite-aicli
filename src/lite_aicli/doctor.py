@@ -107,15 +107,16 @@ def _label(value: object) -> str:
 
 
 def _headless_checks(up: CliUpstreamConfig, environ: Mapping[str, str]) -> list[Check]:
-    """Codex / Gemini CLI: the binary the driver would run, then the CLI's own checks."""
+    """Codex / Antigravity CLI: the binary the driver would run, then the CLI's own checks."""
     from lite_aicli.drivers.headless.clis import HEADLESS_CLIS
     from lite_aicli.drivers.headless.driver import find_binary
 
-    cli_name = f"{up.name}: {up.driver} CLI"
-    found = find_binary(up.driver, environ.get("PATH"))
+    cli = HEADLESS_CLIS[up.driver]()
+    cli_name = f"{up.name}: {cli.binary} CLI"
+    found = find_binary(cli.binary, environ.get("PATH"))
     if found is None:
         return [Check(cli_name, "fail", "not found on PATH: install it and sign in")]
-    checks = HEADLESS_CLIS[up.driver]().doctor_checks(found, environ)
+    checks = cli.doctor_checks(found, environ)
     return [Check(cli_name, "ok", found), *(Check(f"{up.name}: {w}", s, d) for w, s, d in checks)]
 
 

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 import uuid
@@ -42,16 +43,20 @@ from lite_aicli.drivers.wire import (
 # reads it): only names made of these characters are passed.
 SAFE_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
 _FENCE = re.compile(r"\A```[A-Za-z0-9_-]*\n(.*)\n```\Z", re.S)
+SCHEMA_FILE = "schema.json"  # a request's JSON Schema, in the run directory
 
 
 @dataclass(frozen=True)
 class Invocation:
-    """How to start one run: argv, its whole environment, and files written into the run
-    directory first (name -> text: a schema, a settings file). The prompt goes on stdin."""
+    """How to start one run: argv, its whole environment, and what the run directory holds first:
+    empty folders, files (name -> text: a schema) and links to folders (name -> the folder). The
+    prompt goes on stdin."""
 
     argv: list[str]
     env: dict[str, str]
     files: dict[str, str] = field(default_factory=dict)
+    links: dict[str, Path] = field(default_factory=dict)
+    folders: tuple[str, ...] = ()
 
 
 @dataclass
@@ -73,7 +78,8 @@ class EventReader(Protocol):
 
 
 class HeadlessCli(Protocol):
-    name: str  # "codex", "gemini"
+    name: str  # "codex", "gemini": the config's `driver`
+    binary: str  # the program found on PATH: "codex", "agy"
     features: frozenset[str]
     streams_text: bool  # whether its events carry text as it is written
 
@@ -86,6 +92,9 @@ class HeadlessCli(Protocol):
         `cwd` is the run's empty working directory)."""
 
     def reader(self) -> EventReader: ...
+
+    def stdin(self, prompt: str) -> bytes:
+        """What the run reads on stdin: the prompt, as the CLI takes it."""
 
     def doctor_checks(self, binary: str, environ: Mapping[str, str]) -> list[DoctorCheck]:
         """(what, "ok" | "warn" | "fail", detail) for `liteaicli doctor`: the sign-in, read the
@@ -105,10 +114,51 @@ class CliBase:
     def scrubbed(self, environ: Mapping[str, str]) -> dict[str, str]:
         return scrub_env(environ, self.scrubbed_prefixes, self.kept_env)
 
-    def child_env(self) -> dict[str, str]:
-        env = self.scrubbed(os.environ if self._environ is None else self._environ)
+    def stdin(self, prompt: str) -> bytes:
+        return prompt.encode("utf-8")
+
+    def child_env(self, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+        """The child's environment from `environ`, else the one given at construction, else this
+        process's."""
+        if environ is None:
+            environ = os.environ if self._environ is None else self._environ
+        env = self.scrubbed(environ)
         env["NO_COLOR"] = "1"
         return env
+
+
+def run_status(
+    argv: Sequence[str], env: Mapping[str, str], cwd: Path, timeout_s: float
+) -> tuple[int, str]:
+    """A short status command (`codex login status`, `agy models`): its exit code and what it said
+    (stdout and stderr), stdin closed. Raises OSError or SubprocessError."""
+    done = subprocess.run(
+        list(argv),
+        env=dict(env),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return done.returncode, f"{done.stdout}\n{done.stderr}"
+
+
+def prepare_run_dir(run_dir: Path, inv: Invocation) -> None:
+    """Puts the invocation's folders, files and folder links into the run directory."""
+    for name in inv.folders:
+        (run_dir / name).mkdir(parents=True, exist_ok=True)
+    for name, text in inv.files.items():
+        _placed(run_dir, name).write_text(text, encoding="utf-8")
+    for name, target in inv.links.items():
+        _placed(run_dir, name).symlink_to(target, target_is_directory=True)
+
+
+def _placed(run_dir: Path, name: str) -> Path:
+    path = run_dir / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def scrub_env(
@@ -132,7 +182,7 @@ class HeadlessOptions:
 
 def default_runs_dir() -> Path:
     """Where runs live: a folder of this user's, never the shared temp folder, so a CLI that looks
-    upward from its directory for configuration (Gemini's `.env`) finds nothing of anyone else's."""
+    upward from its directory for configuration finds nothing of anyone else's."""
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     else:
@@ -235,12 +285,12 @@ class HeadlessDriver:
 
     def _resolve_binary(self) -> list[str]:
         if self._binary is None:  # looked up again after a miss: the CLI may be installed later
-            found = find_binary(self._cli.name)
+            found = find_binary(self._cli.binary)
             if found is None:
                 raise DriverError(
                     502,
                     "liteaicli_upstream_error",
-                    f"the `{self._cli.name}` CLI is not installed or not on PATH",
+                    f"the `{self._cli.binary}` CLI is not installed or not on PATH",
                 )
             self._binary = [found]
         return self._binary
@@ -258,11 +308,11 @@ class HeadlessDriver:
                 work = run_dir / "work"  # the CLI's working directory: empty
                 inv = self._cli.invocation(binary, parsed.model, run_dir, work, parsed.schema)
                 await self._cli.check_billing(binary, inv.env, work)
-                await asyncio.to_thread(_write_files, run_dir, inv.files)
+                await asyncio.to_thread(prepare_run_dir, run_dir, inv)
                 reader = self._cli.reader()
                 events = jsonl_events(
                     inv.argv,
-                    stdin=headless_prompt(parsed).encode("utf-8"),
+                    stdin=self._cli.stdin(headless_prompt(parsed)),
                     env=inv.env,
                     cwd=work,
                     timeout_s=self._options.timeout_s,
@@ -316,8 +366,3 @@ def _make_run_dir(runs: Path, name: str) -> str:
     run_dir = tempfile.mkdtemp(prefix=f"{name}-", dir=runs)
     os.mkdir(os.path.join(run_dir, "work"))
     return run_dir
-
-
-def _write_files(run_dir: Path, files: Mapping[str, str]) -> None:
-    for name, text in files.items():
-        (run_dir / name).write_text(text, encoding="utf-8")

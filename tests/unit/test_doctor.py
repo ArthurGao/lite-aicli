@@ -55,8 +55,16 @@ def by_name(checks: list[Check]) -> dict[str, Check]:
 
 
 class Runs:
-    def __init__(self, stdout: str, raises: BaseException | None = None, stderr: str = "") -> None:
+    def __init__(
+        self,
+        stdout: str,
+        raises: BaseException | None = None,
+        stderr: str = "",
+        returncode: int = 0,
+    ) -> None:
         self.stdout = stdout
+        self.returncode = returncode
+        self.keychains: str | None = None
         self.stderr = stderr
         self.cwd_listing: list[str] | None = None
         self.raises = raises
@@ -66,9 +74,13 @@ class Runs:
         self.calls.append((args, kwargs))
         cwd = kwargs["cwd"]
         self.cwd_listing = os.listdir(cwd) if os.path.isdir(cwd) else None
+        link = Path(kwargs["env"].get("HOME", "")) / "Library" / "Keychains"
+        self.keychains = os.readlink(link) if link.is_symlink() else None
         if self.raises is not None:
             raise self.raises
-        return subprocess.CompletedProcess(args, 0, stdout=self.stdout, stderr=self.stderr)
+        return subprocess.CompletedProcess(
+            args, self.returncode, stdout=self.stdout, stderr=self.stderr
+        )
 
 
 @pytest.fixture
@@ -551,50 +563,103 @@ def test_a_headless_cli_not_on_path_fails(tmp_path: Path, monkeypatch: pytest.Mo
 
     checks = run_headless(tmp_path, "gemini", {})
 
-    assert checks["gemini: gemini CLI"] == Check(
-        "gemini: gemini CLI", "fail", "not found on PATH: install it and sign in"
+    # The `gemini` driver runs Antigravity CLI, so that is the binary looked for.
+    assert checks["gemini: agy CLI"] == Check(
+        "gemini: agy CLI", "fail", "not found on PATH: install it and sign in"
     )
-    assert "gemini: gemini login" not in checks
+    assert "gemini: agy login" not in checks
+
+
+AGY_MODELS = "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
 
 
 def test_gemini_signed_in_with_google_is_ok_and_the_terms_always_warn(
-    tmp_path: Path, on_path: None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
 ) -> None:
-    home = tmp_path / "ghome"
-    (home / ".gemini").mkdir(parents=True)
-    (home / ".gemini" / "settings.json").write_text(
-        json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}})
-    )
+    runs = Runs(AGY_MODELS)
+    monkeypatch.setattr(subprocess, "run", runs)
 
-    checks = run_headless(tmp_path, "gemini", {"GEMINI_CLI_HOME": str(home)})
+    checks = run_headless(tmp_path, "gemini", {"GEMINI_API_KEY": "k", "PATH": "/bin"})
 
-    assert checks["gemini: gemini login"] == Check(
-        "gemini: gemini login", "ok", "signed in with Google"
-    )
-    terms = checks["gemini: Google terms"]
+    assert checks["gemini: agy CLI"] == Check("gemini: agy CLI", "ok", "/bin/agy")
+    assert checks["gemini: agy login"] == Check("gemini: agy login", "ok", "signed in with Google")
+    terms = checks["gemini: Antigravity terms"]
     assert terms.status == "warn" and "suspended" in terms.detail
+    [(args, kwargs)] = runs.calls
+    assert args == ["/bin/agy", "models"]
+    assert "GEMINI_API_KEY" not in kwargs["env"]  # the same environment the driver's child gets
+    assert kwargs["timeout"] > 0
 
 
-def test_gemini_with_another_sign_in_warns_and_never_shows_more(
-    tmp_path: Path, on_path: None
+def test_gemini_not_signed_in_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
 ) -> None:
-    home = tmp_path / "ghome"
-    (home / ".gemini").mkdir(parents=True)
-    (home / ".gemini" / "settings.json").write_text(
-        json.dumps({"security": {"auth": {"selectedType": "gemini-api-key"}}, "apiKey": "secret"})
-    )
+    said = "Fetching available models...\nError: Please sign in to view available models.\n"
+    monkeypatch.setattr(subprocess, "run", Runs(said))
 
-    check = run_headless(tmp_path, "gemini", {"GEMINI_CLI_HOME": str(home)})["gemini: gemini login"]
+    check = run_headless(tmp_path, "gemini", {})["gemini: agy login"]
 
     assert (check.status, check.detail) == (
-        "warn", "signed in with gemini-api-key; the driver allows only the Google sign-in"
+        "fail", "not signed in: run `agy` and sign in with Google"
     )  # fmt: skip
 
 
-def test_gemini_with_no_settings_fails(tmp_path: Path, on_path: None) -> None:
-    checks = run_headless(tmp_path, "gemini", {"GEMINI_CLI_HOME": str(tmp_path / "none")})
+def test_gemini_sign_in_check_that_cannot_run_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    monkeypatch.setattr(subprocess, "run", Runs("", raises=subprocess.TimeoutExpired("agy", 30)))
 
-    check = checks["gemini: gemini login"]
-    assert (check.status, check.detail) == (
-        "fail", "not signed in: run `gemini` and choose Sign in with Google"
-    )  # fmt: skip
+    check = run_headless(tmp_path, "gemini", {})["gemini: agy login"]
+
+    assert (check.status, check.detail) == ("fail", "`agy models` failed (TimeoutExpired)")
+
+
+def test_gemini_sign_in_check_that_errors_otherwise_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    said = "Fetching available models...\nError: could not reach the server\n"
+    monkeypatch.setattr(subprocess, "run", Runs(said))
+
+    check = run_headless(tmp_path, "gemini", {})["gemini: agy login"]
+
+    assert (check.status, check.detail) == ("fail", "`agy models` failed (it reported an error)")
+
+
+def test_gemini_sign_in_check_runs_as_a_run_does_in_a_home_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    runs = Runs(AGY_MODELS)
+    monkeypatch.setattr(subprocess, "run", runs)
+
+    run_headless(tmp_path, "gemini", {"HOME": str(tmp_path / "user")})
+
+    # The user's own ~/.gemini settings (a model provider, an API key) do not decide the check.
+    [(_, kwargs)] = runs.calls
+    home = Path(kwargs["env"]["HOME"])
+    assert home != tmp_path / "user" and home == Path(kwargs["cwd"]).parent / "home"
+    assert kwargs["env"]["NO_COLOR"] == "1"
+
+
+def test_gemini_sign_in_check_that_exits_with_an_error_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    monkeypatch.setattr(subprocess, "run", Runs("something unexpected\n", returncode=3))
+
+    check = run_headless(tmp_path, "gemini", {})["gemini: agy login"]
+
+    assert (check.status, check.detail) == ("fail", "`agy models` failed (exit 3)")
+
+
+@pytest.mark.posix  # the keychain link is made on macOS only
+def test_gemini_sign_in_check_links_the_keychains_of_the_home_it_was_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    from lite_aicli import common
+
+    monkeypatch.setattr(common, "MACOS", True)
+    runs = Runs(AGY_MODELS)
+    monkeypatch.setattr(subprocess, "run", runs)
+
+    run_headless(tmp_path, "gemini", {"HOME": str(tmp_path / "user")})
+
+    assert runs.keychains == str(tmp_path / "user" / "Library" / "Keychains")
