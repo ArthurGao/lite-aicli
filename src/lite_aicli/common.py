@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import stat
+import sys
 from collections.abc import Awaitable, Callable, Iterable, Iterator, MutableMapping
 from pathlib import Path
 from typing import Any, Protocol
@@ -149,6 +150,7 @@ def add_filter_once(logger: logging.Logger, log_filter: logging.Filter) -> None:
 # entrance, doctor) runs there; the hub runs on a POSIX host and keeps its own checks.
 
 WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
 O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
 O_BINARY: int = getattr(os, "O_BINARY", 0)  # Windows: no newline translation

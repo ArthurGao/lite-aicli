@@ -32,7 +32,7 @@ are built and tested on fakes, end to end (stages L0–L2, A0–A3). See `docs/l
 | --- | --- | --- |
 | Claude subscription | official Claude Agent SDK → your `claude` binary | 2026-11-29 |
 | ChatGPT (Codex) | `driver = "codex"`: the unmodified `codex exec` on your ChatGPT sign-in; no statement permits or forbids it (grey area) | 2026-12-01 |
-| Gemini CLI | `driver = "gemini"`: the unmodified `gemini -p` on your Google sign-in. **Google's terms call this a violation and accounts have been suspended for it** | 2026-12-01 |
+| Gemini (Antigravity CLI) | `driver = "gemini"`: the unmodified `agy` in headless mode on your Google sign-in (install: `curl -fsSL https://antigravity.google/cli/install.sh \| bash`, then run `agy` once to sign in). **Antigravity's terms forbid using it as a raw model proxy or inference backend, which is what this does; Google may suspend your Antigravity access.** Gemini CLI no longer serves personal accounts (since 2026-06-18) | 2026-12-02 |
 | GitHub Copilot | not built (design §9) | 2026-11-29 |
 
 ## Install and use

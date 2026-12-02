@@ -6,7 +6,8 @@ use (the Claude driver, the upstream layer, `Local`, `serve` / `status` / `docto
 on fakes and loopback, the smoke script on the installed wheel (§14 A0–A3 record). A4 done 2026-11-30: host A
 mounts the hub and serves roles through the connector, accepted on the owner's machine (§14 A4 record). W1 and A5
 done 2026-12-01: **v0.3.0** — the user's side on Windows (§15 item 8) and the headless drivers `codex` and `gemini`
-(§5.4, §14 A5 record). Next: A6, then D0–D1. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
+(§5.4, §14 A5 record). 2026-12-02: **v0.3.1** — the `gemini` driver runs Antigravity CLI (`agy`), since Google stopped
+serving personal accounts through Gemini CLI (§3, §5.4, §14 A5 follow-up). Next: A6, then D0–D1. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
 personal learning web app that brings its own LLM layer (host A below, §12).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
@@ -170,7 +171,8 @@ audience (§0) or a new channel means reading the current terms again before any
 | --- | --- | --- |
 | Claude subscription | Claude Code legal page: third-party developers may not "offer Claude.ai login into their own applications, or … route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users", and may not "collect, store, or intermediate Claude.ai credentials or session tokens". The same page says this does not prevent an end user from signing in to the unmodified Claude Code binary with their own subscription. The Agent SDK overview: "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products" | Runs the user's own, unmodified `claude` binary through the official Agent SDK, on the user's computer. Never sees a credential. A host that routes its requests this way for other people is inside the first sentence; the owner accepts that for a few friends (§0) |
 | ChatGPT subscription | No official statement found that permits or forbids third-party use of "Sign in with ChatGPT"; the auth page recommends API keys for automation (read again 2026-12-01: unchanged) | A5: the unmodified `codex` binary in its non-interactive mode (`codex exec`), on the user's own computer. Grey area |
-| Gemini CLI | Terms page: directly accessing the services powering Gemini CLI using third-party software is a violation. Read again 2026-12-01: unchanged, and Google's developer forum has many 2026 reports of 403 suspensions of accounts used through third-party tools (user reports, no official statement) | A5: the unmodified `gemini` binary, never the backing service. Owner 2026-12-01: offered **with the warning** (risk notice version 2, a doctor warning on every run, and host A warns again before switching to it); tested against a fake CLI only, never on the owner's account |
+| Gemini through Antigravity CLI | Read 2026-12-02. Google stopped serving personal accounts (free, AI Pro, Ultra) through Gemini CLI on 2026-06-18 ("This client is no longer supported for Gemini Code Assist for individuals"; measured on the owner's account) and names Antigravity CLI the successor. Antigravity's Additional Terms §6 forbid "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend" and using its OAuth tokens outside its runtime; they permit "using the Antigravity CLI in headless mode" and "calling it as a tool or subagent from another harness". Violations "may result in suspension of your Antigravity access", with no effect on the Google account | 2026-12-02: the unmodified `agy` binary in headless mode (stream-json), never its tokens. **This is the use §6 forbids**; owner 2026-12-02: built anyway, with the warning (risk notice version 3, a doctor warning on every run, host A's warning before switching to it). Accepted live on the owner's free plan |
+| Gemini CLI (until 2026-12-02) | Terms page: directly accessing the services powering Gemini CLI using third-party software is a violation. Read again 2026-12-01: unchanged, and Google's developer forum has many 2026 reports of 403 suspensions of accounts used through third-party tools (user reports, no official statement) | A5: the unmodified `gemini` binary, never the backing service. Owner 2026-12-01: offered **with the warning** (risk notice version 2, a doctor warning on every run, and host A warns again before switching to it); tested against a fake CLI only, never on the owner's account |
 | GitHub Copilot | Official Copilot SDK; authentication by the CLI's stored login or by the developer's own GitHub OAuth app; a Copilot subscription is required | Not in v1. A5 uses the official SDK |
 | API keys, Ollama | Standard use | Forwarded like any other upstream; the key stays in the upstream's environment on the user's computer |
 
@@ -553,7 +555,30 @@ in, billing, upstream).
   the last `agent_message`; usage from `turn.completed` (input includes cached, output includes reasoning). It
   streams no text deltas, so a stream is buffered. Live (2026-12-01, `gpt-5.6-luna`): plain, tool call, schema and
   stream each in about 4 s; Codex's own instructions cost about 8.7k prompt tokens per call.
-- **Gemini CLI** (read from @google/gemini-cli 0.71.1; fake CLI only): `gemini -p " " -o stream-json -m <model>
+- **Gemini through Antigravity CLI** (agy 1.5.22, measured live 2026-12-02; replaces the Gemini CLI driver below,
+  same driver name `gemini`): `agy --input-format stream-json --output-format stream-json --model <m> --settings
+  <json> --disable-slash-commands` (+ `--json-schema <file>`); the prompt is one stdin line `{"event": "user",
+  "message": {"content": ...}}` (`-p` takes it as an argument, too long for a Windows command line). **Isolation**:
+  agy reads settings, MCP servers, hooks, plugins and skills from `$HOME/.gemini` with no variable to move it, so the
+  run's HOME (and USERPROFILE) is an empty folder in the run directory; a run asked what it loaded named only agy's
+  built-in skills. The sign-in is in the OS keyring; macOS' `security` finds the login keychain under
+  `$HOME/Library/Keychains`, so on macOS only that folder is linked into the run's home (the run's removal unlinks
+  it, never follows it; a test pins this). Tools cannot be removed: `--settings` (this run only, never saved) sets
+  `agentMode` "" (a `-p` run defaults to auto), `toolPermission` "strict" and denies every action (`command`,
+  `unsandboxed`, `read_file`, `write_file`, `read_url`, `execute_url`, `download_url`, `mcp`); a model asked to run
+  `ls /` got "Permission denied … Matches user-configured deny rule". Not every tool falls under a deny rule
+  (`search_web`, sub-agents, `send_message`, `schedule`; measured: `search_web` ran), so the run is **stopped at its
+  first `tool` step** and its process tree killed (found by an automated security review; a tool may still have
+  started by then). agy updates itself, so a new kind of tool needs no release of lite-aicli to appear.
+  **Billing lock**: an API key serves only with `modelProvider` "gemini" in the settings plus `GEMINI_API_KEY`, ADC
+  only with `AGY_ADC_AUTH`; the run's settings name no provider and the environment loses every `GEMINI_`,
+  `GOOGLE_`, `AGY_`, `ANTIGRAVITY_` and `CLOUDSDK_` name. Text streams as `step_update` `text_delta`s; the reply is
+  the `result`'s `response`, or its `structured_output` with a schema (agy may add a turn that writes the value
+  again, so `response` can hold it twice); usage from the `result` (`input_tokens` leaves out
+  `cache_read_tokens`, which OpenAI's `prompt_tokens` counts). `doctor` runs `agy models`, which asks to sign in
+  when not signed in. Live (`gemini-4-hydrogen-low`, free plan): plain, tool call, schema and stream in 6–10 s;
+  agy's own instructions cost about 10k prompt tokens per call.
+- **Gemini CLI** (superseded 2026-12-02; read from @google/gemini-cli 0.71.1; fake CLI only): `gemini -p " " -o stream-json -m <model>
   --approval-mode default -e none --skip-trust`, the prompt on stdin. A system settings file per run, named by
   `GEMINI_CLI_SYSTEM_SETTINGS_PATH` (the layer that overrides every other): no built-in tool (`tools.core` names
   none), no tool discovery, MCP server, hook, skill, extension or sub-agent, and `security.auth.enforcedType`
@@ -1329,6 +1354,16 @@ suggestion to cache `codex login status` was rejected (the billing lock holds fo
 prompt write that outlived the deadline escaped as a bare `TimeoutError` (fixed: 504 `liteaicli_timeout`); a whole
 Gemini message after its deltas would repeat the text (0.71.1 sends only deltas; handled anyway: a whole
 message is the reply only when no delta came).
+
+**A5 follow-up (2026-12-02, v0.3.1): Gemini through Antigravity CLI.** Live on the owner's account, Gemini CLI first
+refused `--ignore-env` (read by its loader, unknown to its parser), then could not find its sign-in from a private
+home (0.72.0 keeps it in `~/.gemini/oauth_creds.json`), then Google refused the client itself: personal accounts are
+no longer served through Gemini CLI (since 2026-06-18). The owner chose Antigravity CLI knowing its terms forbid
+this use (§3), keeping the driver name `gemini`. The headless frame gained `binary` (the program on PATH, which the
+doctor shares), `stdin` (the prompt as the CLI takes it) and `links` in an `Invocation`. The fake CLI accepts only
+the flags `agy --help` lists. The risk notice is version 3 (Antigravity and its terms), so it is accepted again.
+Tests: the driver's 15 agy tests were seen failing before the code; the keychain-link test fails with a cleanup
+that follows links; the `structured_output` test failed first on the live finding.
 
 ## 15. Open questions
 

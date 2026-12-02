@@ -26,11 +26,13 @@ from typing import Any
 
 from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.headless.driver import (
+    SCHEMA_FILE,
     CheckStatus,
     CliBase,
     DoctorCheck,
     Invocation,
     Outcome,
+    run_status,
 )
 from lite_aicli.drivers.headless.process import Exit
 from lite_aicli.drivers.wire import openai_usage
@@ -54,6 +56,7 @@ LOGIN_CHECKS: dict[str, tuple[CheckStatus, str]] = {
 
 class CodexCli(CliBase):
     name = "codex"
+    binary = "codex"
     features = frozenset({"tools", "structured", "stream"})
     streams_text = False  # an agent message arrives whole
     # Never in the child's environment: keys and endpoints that would bill per token or send the
@@ -73,8 +76,8 @@ class CodexCli(CliBase):
             argv += ["-c", f"features.{feature}=false"]
         files: dict[str, str] = {}
         if schema is not None:
-            files["schema.json"] = json.dumps(schema)
-            argv += ["--output-schema", str(run_dir / "schema.json")]
+            files[SCHEMA_FILE] = json.dumps(schema)
+            argv += ["--output-schema", str(run_dir / SCHEMA_FILE)]
         argv.append("-")  # the prompt on stdin
         return Invocation(argv, self.child_env(), files)
 
@@ -103,7 +106,7 @@ class CodexCli(CliBase):
 
     def doctor_checks(self, binary: str, environ: Mapping[str, str]) -> list[DoctorCheck]:
         try:
-            state = login_state([binary], self.scrubbed(environ))
+            state = login_state([binary], self.child_env(environ))
         except (OSError, subprocess.SubprocessError) as exc:
             return [("codex login", "fail", f"`codex login status` failed ({type(exc).__name__})")]
         return [("codex login", *LOGIN_CHECKS[state])]
@@ -113,16 +116,8 @@ def login_state(binary: Sequence[str], env: Mapping[str, str], cwd: Path | None 
     """ "chatgpt", "api_key" or "none", from `codex login status` run with `env` in an empty
     directory (no project configuration is read); raises OSError / SubprocessError."""
     with tempfile.TemporaryDirectory(prefix="liteaicli-codex-status-") as fresh:
-        done = subprocess.run(
-            [*binary, "login", "status"],
-            env=dict(env),
-            cwd=cwd if cwd is not None else fresh,
-            capture_output=True,
-            text=True,
-            timeout=STATUS_TIMEOUT_S,
-            check=False,
-        )
-    said = f"{done.stdout}\n{done.stderr}"
+        where = cwd if cwd is not None else Path(fresh)
+        _, said = run_status([*binary, "login", "status"], env, where, STATUS_TIMEOUT_S)
     if SIGNED_IN in said:
         return "chatgpt"
     return "api_key" if "API key" in said else "none"

@@ -31,7 +31,8 @@ the protocol, the connector (`liteaicli connect`) and the hub (connect endpoint,
 (design §14). **A4 done 2026-11-30**: host A mounts the hub and serves roles through the connector, accepted on
 the owner's machine. **W1 and A5 done 2026-12-01: v0.3.0** — the user's side on Windows (CI on a Windows runner; the hub and
 the connector stay POSIX) and the headless drivers `codex` and `gemini` (design §5.4, §14 A5 record; Codex
-accepted live, Gemini on a fake CLI by the owner's choice). Next: A6 (several accounts in one host), then
+accepted live). **v0.3.1 (2026-12-02)**: the `gemini` driver runs Antigravity CLI (`agy`), accepted live; its terms
+forbid this use and the owner chose it knowing that (design §3, §14 A5 follow-up). Next: A6 (several accounts in one host), then
 D0–D1 (Copilot).
 
 ## Rules

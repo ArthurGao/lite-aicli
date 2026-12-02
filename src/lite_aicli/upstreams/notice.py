@@ -16,20 +16,21 @@ from lite_aicli.common import O_NOFOLLOW, restrict_to_owner
 from lite_aicli.upstreams.errors import ConfigError
 from lite_aicli.upstreams.usage import ensure_private_dir
 
-NOTICE_VERSION = 2  # 2 (A5): Codex and Gemini CLI, and what Google's terms say
+NOTICE_VERSION = 3  # 2 (A5): Codex and Gemini CLI; 3: Gemini through Antigravity CLI, its terms
 FILE_NAME = "accepted-notice"
 _READ_LIMIT = 4096
 
 NOTICE = f"""\
 lite-aicli: read this before first use (notice version {NOTICE_VERSION})
 
-- What it does: it runs the signed-in AI CLIs on this computer (Claude Code, Codex, Gemini CLI)
+- What it does: it runs the signed-in AI CLIs on this computer (Claude Code, Codex, Antigravity CLI)
   as plain model calls, for programs on this computer.
 - Whose subscription, whose risk: your subscription, and the risk is yours. The vendors' terms
   restrict products that run on consumer subscriptions; a vendor may rate-limit or suspend your
   account. The basis and the date checked for each channel are in the README's channel table.
-- Gemini CLI: Google's terms say using its sign-in from other software is a violation, and
-  accounts have been suspended for it. Use it only if you accept losing that Google account.
+- Gemini (through Antigravity CLI): Antigravity's terms forbid using it "as a raw model proxy for
+  an external agent loop or inference backend", which is what lite-aicli does; Google may suspend
+  your Antigravity access for it. Use it only if you accept that.
 - Any program on this computer that can reach 127.0.0.1:8761 can spend your subscription, within
   the caps. Set LITEAICLI_LOCAL_TOKEN before `liteaicli serve`, and set daily caps
   ([limits] daily_requests and daily_tokens in the configuration).

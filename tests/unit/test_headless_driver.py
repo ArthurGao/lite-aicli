@@ -1,20 +1,23 @@
-"""The headless drivers (Codex, Gemini CLI) against a fake CLI process (tests/fake_headless.py)."""
+"""The headless drivers (Codex; Gemini through Antigravity CLI) against a fake CLI process
+(tests/fake_headless.py)."""
 
 from __future__ import annotations
 
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lite_aicli import common
 from lite_aicli.drivers.base import DriverError, StreamUsage
 from lite_aicli.drivers.headless import driver as driver_module
 from lite_aicli.drivers.headless.codex import DISABLED_FEATURES, CodexCli
 from lite_aicli.drivers.headless.driver import HeadlessDriver, HeadlessOptions
-from lite_aicli.drivers.headless.gemini import SYSTEM_SETTINGS, GeminiCli
+from lite_aicli.drivers.headless.gemini import SETTINGS, GeminiCli
 
 FAKE = str(Path(__file__).resolve().parent.parent / "fake_headless.py")
 REAL_DEFAULT_RUNS_DIR = driver_module.default_runs_dir
@@ -34,14 +37,6 @@ CODEX_OK = [
     {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "pong"}},
     {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 80,
                                          "output_tokens": 7, "reasoning_output_tokens": 3}},
-]  # fmt: skip
-GEMINI_OK = [
-    {"type": "init", "session_id": "s", "model": "gemini-x"},
-    {"type": "message", "role": "user", "content": "the prompt"},
-    {"type": "message", "role": "assistant", "content": "Hel", "delta": True},
-    {"type": "message", "role": "assistant", "content": "lo", "delta": True},
-    {"type": "result", "status": "success",
-     "stats": {"total_tokens": 15, "input_tokens": 12, "output_tokens": 3, "cached": 0}},
 ]  # fmt: skip
 
 
@@ -292,7 +287,30 @@ async def test_codex_stream_is_buffered_then_finished(fake: Fake) -> None:
     assert (usage.total_tokens, usage.final) == (107, True)
 
 
-# ---- Gemini -------------------------------------------------------------------------------------
+# ---- Gemini (through Antigravity CLI, `agy`) ----------------------------------------------------
+
+
+def agy_step(index: int, state: str, kind: str, **extra: Any) -> dict[str, Any]:
+    update = {"conversation_id": "c", "step_index": index, "state": state, "step_type": kind}
+    return {"event": "step_update", "step_update": update | extra}
+
+
+AGY_USAGE = {"input_tokens": 12, "output_tokens": 3, "thinking_tokens": 1, "cache_read_tokens": 5,
+             "total_tokens": 15}  # fmt: skip
+GEMINI_OK = [
+    {"event": "init", "conversation_id": "c",
+     "init": {"model": "m", "cwd": "/w", "tools": ["run_command"], "permission_mode": "strict"}},
+    agy_step(0, "DONE", "user_input"),
+    agy_step(1, "ACTIVE", "agent_response", text_delta="Hel"),
+    agy_step(1, "DONE", "agent_response", text_delta="lo", usage=AGY_USAGE),
+    {"event": "result", "result": {"conversation_id": "c", "status": "SUCCESS",
+                                   "response": "Hello", "num_turns": 1, "usage": AGY_USAGE}},
+]  # fmt: skip
+
+
+def agy_failed(error: str) -> list[dict[str, Any]]:
+    return [GEMINI_OK[0], {"event": "result", "result": {
+        "conversation_id": "", "status": "ERROR", "response": "", "error": error}}]  # fmt: skip
 
 
 async def test_gemini_streams_text_as_it_is_written(fake: Fake) -> None:
@@ -309,47 +327,131 @@ async def test_gemini_streams_text_as_it_is_written(fake: Fake) -> None:
     ]
 
 
-async def test_gemini_complete_joins_the_deltas_and_reports_usage(fake: Fake) -> None:
+async def test_gemini_complete_is_the_result_and_counts_cached_input(fake: Fake) -> None:
     fake.plan(events=GEMINI_OK)
 
     reply = await gemini().complete(request())
 
     assert reply["choices"][0]["message"]["content"] == "Hello"
-    assert reply["usage"] == {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}
+    # input_tokens leaves out what was read from the cache; OpenAI's prompt_tokens counts it.
+    assert reply["usage"] == {"prompt_tokens": 17, "completion_tokens": 3, "total_tokens": 20}
 
 
-async def test_gemini_runs_with_the_override_settings_and_no_keys(
-    fake: Fake, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_gemini_runs_agy_with_the_prompt_as_one_message_on_stdin(fake: Fake) -> None:
     fake.plan(events=GEMINI_OK)
-    for name in (
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-        "GOOGLE_CLOUD_PROJECT",
-        "GOOGLE_GEMINI_BASE_URL",
-        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
-    ):
-        monkeypatch.setenv(name, "should-not-leak")  # fmt: skip
-    monkeypatch.setenv("GEMINI_CLI_HOME", "/tmp/gemini-home")
 
-    await gemini().complete(request())
+    await gemini().complete(request("ping"))
 
+    # `-p` takes the prompt as an argument (too long for a Windows command line); stream-json
+    # input reads it from stdin, one turn per line, and ends at end of input (agy 1.5.22).
     [run] = fake.runs()
-    assert "should-not-leak" not in run["env"].values()
-    assert run["env"]["GEMINI_CLI_HOME"] == "/tmp/gemini-home"
-    assert run["settings"] == SYSTEM_SETTINGS
-    assert run["settings"]["security"]["auth"]["enforcedType"] == "oauth-personal"
-    assert run["settings"]["tools"]["core"] == ["liteaicli_no_tool"]
+    [line] = run["stdin"].splitlines()
+    sent = json.loads(line)
+    assert sent["event"] == "user" and "ping" in sent["message"]["content"]
     argv = run["argv"]
-    assert argv[argv.index("-o") + 1] == "stream-json"
-    assert argv[argv.index("-e") + 1] == "none"
+    assert "-p" not in argv and "--print" not in argv
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert argv[argv.index("--model") + 1] == "gpt-5.6-luna"
+    assert "--disable-slash-commands" in argv
+    assert "--dangerously-skip-permissions" not in argv
     assert run["work_files"] == []
 
 
-async def test_gemini_quota_result_is_429(fake: Fake) -> None:
-    fake.plan(events=[GEMINI_OK[0], {"type": "result", "status": "error", "error": {
-        "type": "api_error", "message": "RESOURCE_EXHAUSTED: secret"}}], exit=1)  # fmt: skip
+async def test_gemini_runs_in_a_home_of_its_own_with_every_tool_denied(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.plan(events=GEMINI_OK)
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH",
+                 "AGY_ACCOUNT", "ANTIGRAVITY_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):  # fmt: skip
+        monkeypatch.setenv(name, "should-not-leak")
+
+    await gemini().complete(request())
+
+    # agy reads its settings, MCP servers, hooks, plugins and skills from $HOME/.gemini: the run
+    # gets an empty home of its own, so none of the user's load. No key, endpoint or ADC switch
+    # reaches it, and the settings name no model provider: only the Google sign-in can serve it.
+    [run] = fake.runs()
+    assert "should-not-leak" not in run["env"].values()
+    home = Path(run["env"]["HOME"])
+    assert home == Path(run["cwd"]).parent / "home"
+    assert run["env"]["USERPROFILE"] == str(home)  # Windows' home
+    assert run["settings"] == SETTINGS
+    assert "modelProvider" not in run["settings"]
+    assert run["settings"]["agentMode"] == ""  # not the `auto` mode `-p` would default to
+    assert set(run["settings"]["permissions"]["deny"]) >= {
+        "command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)", "read_url(*)",
+        "execute_url(*)", "download_url(*)", "mcp(*)",
+    }  # fmt: skip
+    assert run["settings"]["permissions"].get("allow", []) == []
+
+
+@pytest.fixture
+def macos_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Runs as on macOS, for a user whose home is returned (links need POSIX symlinks)."""
+    if os.name == "nt":
+        pytest.skip("the link is made only on macOS")
+    monkeypatch.setattr(common, "MACOS", True)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    return tmp_path / "user"
+
+
+async def test_gemini_on_macos_links_only_the_keychains_into_its_home(
+    fake: Fake, macos_home: Path
+) -> None:
+    fake.plan(events=GEMINI_OK)
+
+    await gemini().complete(request())
+
+    # The sign-in is in the login keychain, which `security` finds under $HOME/Library/Keychains.
+    [run] = fake.runs()
+    assert run["keychains"] == str(macos_home / "Library" / "Keychains")
+    assert run["home_files"] == ["Library"]
+
+
+async def test_gemini_elsewhere_links_nothing_into_its_home(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.plan(events=GEMINI_OK)
+    monkeypatch.setattr(common, "MACOS", False)
+
+    await gemini().complete(request())
+
+    [run] = fake.runs()  # Windows' Credential Manager and Linux's Secret Service need no home
+    assert run["keychains"] is None
+    assert run["home_files"] == []  # the home exists, empty
+
+
+async def test_gemini_passes_the_schema_as_a_file_and_replies_its_structured_output(
+    fake: Fake,
+) -> None:
+    # With a schema agy may add a turn that writes the value again, and `response` then holds
+    # both (agy 1.5.22, measured): the value is `structured_output`, which agy checked.
+    twice = '{"a": 1}\n{"a":1}\n'
+    fake.plan(events=[*GEMINI_OK[:2], {"event": "result", "result": {
+        "status": "SUCCESS", "response": twice, "structured_output": {"a": 1}, "num_turns": 2,
+        "usage": AGY_USAGE}}])  # fmt: skip
+
+    reply = await gemini().complete(request(response_format=SCHEMA))
+
+    [run] = fake.runs()
+    assert run["schema"] == {"type": "object"}
+    assert reply["choices"][0]["message"]["content"] == '{"a":1}'
+
+
+async def test_gemini_using_a_tool_of_its_own_is_refused(fake: Fake) -> None:
+    info = {"name": "run_command", "parameters": {"CommandLine": "ls /"}}
+    tool = agy_step(2, "ERROR", "tool", tool_name="run_command", tool_info=info)
+    fake.plan(events=[*GEMINI_OK[:2], tool, *GEMINI_OK[2:]])
+
+    with pytest.raises(DriverError) as err:
+        await gemini().complete(request())
+
+    assert err.value.message == "gemini ran a tool of its own; the run was stopped"
+
+
+async def test_gemini_quota_error_is_429_without_its_words(fake: Fake) -> None:
+    fake.plan(events=agy_failed("RESOURCE_EXHAUSTED: quota for secret-project"), exit=1)
 
     with pytest.raises(DriverError) as err:
         await gemini().complete(request())
@@ -358,22 +460,34 @@ async def test_gemini_quota_result_is_429(fake: Fake) -> None:
     assert "secret" not in err.value.message
 
 
-async def test_gemini_using_a_tool_of_its_own_is_refused(fake: Fake) -> None:
-    fake.plan(events=[GEMINI_OK[0], {"type": "tool_use", "tool_name": "read_file"}, *GEMINI_OK[2:]])
+async def test_gemini_not_signed_in_says_how_to_sign_in(fake: Fake) -> None:
+    fake.plan(events=agy_failed("error getting token source: You are not logged into Antigravity."),
+              exit=1)  # fmt: skip
 
     with pytest.raises(DriverError) as err:
         await gemini().complete(request())
 
-    assert err.value.message == "gemini ran a tool of its own; the reply is refused"
+    assert (err.value.status, err.value.type) == (502, "liteaicli_not_signed_in")
+    assert err.value.message == "Antigravity is not signed in: run `agy` and sign in with Google"
 
 
-async def test_gemini_bad_input_exit_42(fake: Fake) -> None:
-    fake.plan(events=[], exit=42)
+async def test_gemini_other_error_is_502_without_its_words(fake: Fake) -> None:
+    fake.plan(events=agy_failed("invalid model selection secret-model"), exit=1)
 
     with pytest.raises(DriverError) as err:
         await gemini().complete(request())
 
-    assert err.value.message == "gemini refused its input"
+    assert (err.value.status, err.value.type) == (502, "liteaicli_upstream_error")
+    assert "secret" not in err.value.message
+
+
+async def test_gemini_ending_without_a_result_is_502(fake: Fake) -> None:
+    fake.plan(events=GEMINI_OK[:3], exit=2)
+
+    with pytest.raises(DriverError) as err:
+        await gemini().complete(request())
+
+    assert err.value.message == "gemini ended without a reply (exit 2)"
 
 
 def _alive(pid: int) -> bool:
@@ -399,46 +513,8 @@ async def test_a_cli_that_never_reads_its_prompt_times_out_as_504(fake: Fake) ->
     assert (err.value.status, err.value.type) == (504, "liteaicli_timeout")
 
 
-async def test_gemini_complete_message_after_deltas_is_not_repeated(fake: Fake) -> None:
-    whole = {"type": "message", "role": "assistant", "content": "Hello"}  # no delta flag
-    fake.plan(events=[*GEMINI_OK[:4], whole, GEMINI_OK[-1]])
-
-    chunks = [c async for c in gemini().stream(request(stream=True))]
-    reply = await gemini().complete(request())
-
-    texts = [c["choices"][0]["delta"].get("content") for c in chunks]
-    assert "".join(t for t in texts if t) == "Hello"
-    assert reply["choices"][0]["message"]["content"] == "Hello"
-
-
-async def test_gemini_complete_message_alone_is_the_reply(fake: Fake) -> None:
-    whole = {"type": "message", "role": "assistant", "content": "Hello"}
-    fake.plan(events=[GEMINI_OK[0], whole, GEMINI_OK[-1]])
-
-    reply = await gemini().complete(request())
-
-    assert reply["choices"][0]["message"]["content"] == "Hello"
-
-
-async def test_gemini_reads_no_dotenv_and_its_endpoints_cannot_be_filled_in(fake: Fake) -> None:
-    # Gemini CLI loads `.env` files from its directory upward and fills in only names that are not
-    # set (0.71.1): it searches none, and the names that pick a key, an endpoint or a project are
-    # set empty so no `.env` (not even the user's ~/.env) can supply them.
-    fake.plan(events=GEMINI_OK)
-
-    await gemini().complete(request())
-
-    [run] = fake.runs()
-    assert "--ignore-env" in run["argv"]
-    assert run["settings"]["advanced"]["ignoreLocalEnv"] is True
-    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL",
-                 "GOOGLE_VERTEX_BASE_URL", "GOOGLE_CLOUD_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI",
-                 "GOOGLE_APPLICATION_CREDENTIALS"):  # fmt: skip
-        assert run["env"][name] == "", name
-
-
 async def test_runs_live_in_a_private_folder_of_this_user(fake: Fake, tmp_path: Path) -> None:
-    # Not the shared temp folder: a CLI that looks upward for configuration (Gemini's `.env`)
+    # Not the shared temp folder: a CLI that looks upward for configuration
     # must find nothing another user could have put there.
     fake.plan(events=CODEX_OK)
     runs = tmp_path / "runs"
@@ -453,3 +529,34 @@ async def test_runs_live_in_a_private_folder_of_this_user(fake: Fake, tmp_path: 
 
 def test_the_default_runs_folder_is_under_the_users_home() -> None:
     assert REAL_DEFAULT_RUNS_DIR().is_relative_to(Path.home())
+
+
+async def test_removing_a_run_never_touches_what_its_links_point_to(
+    fake: Fake, macos_home: Path
+) -> None:
+    fake.plan(events=GEMINI_OK)
+    keychains = macos_home / "Library" / "Keychains"
+    keychains.mkdir(parents=True)
+    (keychains / "login.keychain-db").write_text("kept")
+
+    await gemini().complete(request())
+
+    [run] = fake.runs()
+    assert not Path(run["cwd"]).parent.exists()  # the run is gone
+    assert (keychains / "login.keychain-db").read_text() == "kept"  # the user's keychains are not
+
+
+async def test_gemini_stops_the_run_at_its_first_tool_step(fake: Fake) -> None:
+    # Some of agy's tools (search_web, send_message, schedule, ...) no deny rule covers; measured:
+    # search_web ran. The run is stopped as soon as one starts, not when agy ends.
+    tool = agy_step(2, "ACTIVE", "tool", tool_name="search_web")
+    fake.plan(events=[*GEMINI_OK[:2], tool], sleep=30)
+
+    started = time.monotonic()
+    with pytest.raises(DriverError) as err:
+        await gemini().complete(request())
+
+    assert err.value.message == "gemini ran a tool of its own; the run was stopped"
+    assert time.monotonic() - started < 10
+    [run] = fake.runs()
+    assert not _alive(run["pid"])
