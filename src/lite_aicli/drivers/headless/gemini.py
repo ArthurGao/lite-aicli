@@ -18,7 +18,8 @@ Measured with agy 1.5.22 on the owner's machine on 2026-12-02:
   so on macOS that one folder is linked into the run's home. lite-aicli never reads the keyring.
 - Tools cannot be removed; `--settings` (for the run only, never saved) denies every kind of
   action. A model asked to run `ls /` got "Permission denied ... Matches user-configured deny
-  rule". A run that used any tool is refused, so a reply never comes from one.
+  rule". Not every tool falls under a deny rule (search_web ran, measured 2026-12-02): the run is
+  stopped at its first tool step and its process tree killed, so a reply never comes from one.
 - An API key serves only with `modelProvider: "gemini"` in the settings and GEMINI_API_KEY set;
   ADC only with AGY_ADC_AUTH. Neither reaches the run: the billing lock.
 - Events (`stream-json`): `init`, `step_update` (`step_type` "agent_response" with `text_delta`,
@@ -148,7 +149,6 @@ class GeminiReader:
         self._text = ""
         self._usage: dict[str, int] | None = None
         self._error: str | None = None
-        self._tool_used = False
 
     def read(self, event: Mapping[str, Any]) -> str | None:
         kind = event.get("event")
@@ -156,7 +156,13 @@ class GeminiReader:
             step = event.get("step_update")
             step = step if isinstance(step, Mapping) else {}
             if step.get("step_type") == "tool":
-                self._tool_used = True  # every tool is denied: a run that tried one is refused
+                # Not every tool can be denied (search_web ran under the deny rules, measured): the
+                # run is stopped at the first one, and the driver kills its process tree.
+                raise DriverError(
+                    502,
+                    "liteaicli_upstream_error",
+                    "gemini ran a tool of its own; the run was stopped",
+                )
             elif step.get("step_type") == "agent_response":
                 delta = step.get("text_delta")
                 if isinstance(delta, str) and delta:
@@ -181,12 +187,6 @@ class GeminiReader:
         return None
 
     def finish(self, exit: Exit) -> Outcome:
-        if self._tool_used:
-            raise DriverError(
-                502,
-                "liteaicli_upstream_error",
-                "gemini ran a tool of its own; the reply is refused",
-            )
         if self._error is not None:
             raise _error(self._error)
         if self._usage is None:

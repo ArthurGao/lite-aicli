@@ -566,7 +566,10 @@ in, billing, upstream).
   it, never follows it; a test pins this). Tools cannot be removed: `--settings` (this run only, never saved) sets
   `agentMode` "" (a `-p` run defaults to auto), `toolPermission` "strict" and denies every action (`command`,
   `unsandboxed`, `read_file`, `write_file`, `read_url`, `execute_url`, `download_url`, `mcp`); a model asked to run
-  `ls /` got "Permission denied … Matches user-configured deny rule", and a run with any `tool` step is refused.
+  `ls /` got "Permission denied … Matches user-configured deny rule". Not every tool falls under a deny rule
+  (`search_web`, sub-agents, `send_message`, `schedule`; measured: `search_web` ran), so the run is **stopped at its
+  first `tool` step** and its process tree killed (found by an automated security review; a tool may still have
+  started by then). agy updates itself, so a new kind of tool needs no release of lite-aicli to appear.
   **Billing lock**: an API key serves only with `modelProvider` "gemini" in the settings plus `GEMINI_API_KEY`, ADC
   only with `AGY_ADC_AUTH`; the run's settings name no provider and the environment loses every `GEMINI_`,
   `GOOGLE_`, `AGY_`, `ANTIGRAVITY_` and `CLOUDSDK_` name. Text streams as `step_update` `text_delta`s; the reply is

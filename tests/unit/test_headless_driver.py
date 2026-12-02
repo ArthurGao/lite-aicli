@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -446,7 +447,7 @@ async def test_gemini_using_a_tool_of_its_own_is_refused(fake: Fake) -> None:
     with pytest.raises(DriverError) as err:
         await gemini().complete(request())
 
-    assert err.value.message == "gemini ran a tool of its own; the reply is refused"
+    assert err.value.message == "gemini ran a tool of its own; the run was stopped"
 
 
 async def test_gemini_quota_error_is_429_without_its_words(fake: Fake) -> None:
@@ -543,3 +544,19 @@ async def test_removing_a_run_never_touches_what_its_links_point_to(
     [run] = fake.runs()
     assert not Path(run["cwd"]).parent.exists()  # the run is gone
     assert (keychains / "login.keychain-db").read_text() == "kept"  # the user's keychains are not
+
+
+async def test_gemini_stops_the_run_at_its_first_tool_step(fake: Fake) -> None:
+    # Some of agy's tools (search_web, send_message, schedule, ...) no deny rule covers; measured:
+    # search_web ran. The run is stopped as soon as one starts, not when agy ends.
+    tool = agy_step(2, "ACTIVE", "tool", tool_name="search_web")
+    fake.plan(events=[*GEMINI_OK[:2], tool], sleep=30)
+
+    started = time.monotonic()
+    with pytest.raises(DriverError) as err:
+        await gemini().complete(request())
+
+    assert err.value.message == "gemini ran a tool of its own; the run was stopped"
+    assert time.monotonic() - started < 10
+    [run] = fake.runs()
+    assert not _alive(run["pid"])
