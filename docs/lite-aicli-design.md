@@ -4,8 +4,9 @@
 endpoint, pairing tokens, the OpenAI-compatible facade, `liteaicli hub serve`) on top of L2's v0.1.0 for local
 use (the Claude driver, the upstream layer, `Local`, `serve` / `status` / `doctor` / `accept-risk`); every test
 on fakes and loopback, the smoke script on the installed wheel (§14 A0–A3 record). A4 done 2026-11-30: host A
-mounts the hub and serves roles through the connector, accepted on the owner's machine (§14 A4 record). Next: A5,
-A6, then D0–D1. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
+mounts the hub and serves roles through the connector, accepted on the owner's machine (§14 A4 record). W1 and A5
+done 2026-12-01: **v0.3.0** — the user's side on Windows (§15 item 8) and the headless drivers `codex` and `gemini`
+(§5.4, §14 A5 record). Next: A6, then D0–D1. Repository github.com/ArthurGao/lite-aicli (public, §0). The first host is a
 personal learning web app that brings its own LLM layer (host A below, §12).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
@@ -168,8 +169,8 @@ audience (§0) or a new channel means reading the current terms again before any
 | Channel | What the vendor says | What lite-aicli does |
 | --- | --- | --- |
 | Claude subscription | Claude Code legal page: third-party developers may not "offer Claude.ai login into their own applications, or … route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users", and may not "collect, store, or intermediate Claude.ai credentials or session tokens". The same page says this does not prevent an end user from signing in to the unmodified Claude Code binary with their own subscription. The Agent SDK overview: "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products" | Runs the user's own, unmodified `claude` binary through the official Agent SDK, on the user's computer. Never sees a credential. A host that routes its requests this way for other people is inside the first sentence; the owner accepts that for a few friends (§0) |
-| ChatGPT subscription | No official statement found that permits or forbids third-party use of "Sign in with ChatGPT"; the auth page recommends API keys for automation | Not in v1. A5 runs the unmodified `codex` binary in its non-interactive mode. Grey area |
-| Gemini CLI | Terms page: directly accessing the services powering Gemini CLI using third-party software is a violation. Users report suspensions; not confirmed from an official source | Not in v1. A5 drives the unmodified `gemini` binary and never calls the backing service; the terms are read again before A5 starts |
+| ChatGPT subscription | No official statement found that permits or forbids third-party use of "Sign in with ChatGPT"; the auth page recommends API keys for automation (read again 2026-12-01: unchanged) | A5: the unmodified `codex` binary in its non-interactive mode (`codex exec`), on the user's own computer. Grey area |
+| Gemini CLI | Terms page: directly accessing the services powering Gemini CLI using third-party software is a violation. Read again 2026-12-01: unchanged, and Google's developer forum has many 2026 reports of 403 suspensions of accounts used through third-party tools (user reports, no official statement) | A5: the unmodified `gemini` binary, never the backing service. Owner 2026-12-01: offered **with the warning** (risk notice version 2, a doctor warning on every run, and host A warns again before switching to it); tested against a fake CLI only, never on the owner's account |
 | GitHub Copilot | Official Copilot SDK; authentication by the CLI's stored login or by the developer's own GitHub OAuth app; a Copilot subscription is required | Not in v1. A5 uses the official SDK |
 | API keys, Ollama | Standard use | Forwarded like any other upstream; the key stays in the upstream's environment on the user's computer |
 
@@ -528,10 +529,37 @@ entrance; a caller of the driver alone should know it.
 
 Features: `tools`, `structured`, `stream`.
 
-**Other drivers (A5).** `codex` (its non-interactive `exec` mode), `gemini`, `copilot`. Each declares only the
-features it can really deliver; one that cannot hand a tool call back declares no `tools`, and the facade
-then refuses requests with tools (§6.3) instead of the driver imitating them. Flags and behaviour are read
-from the installed version when the stage starts.
+**Headless drivers (A5): `codex` and `gemini`** (`drivers/headless/`; `copilot` is D0–D1). A CLI's
+non-interactive mode, one process per request, at most `max_concurrency` at a time, in a fresh directory whose
+`work/` subdirectory (empty) is the CLI's working directory and is removed afterwards; past `timeout_s` or on a
+cancel the whole process tree is killed (a process group on POSIX, `taskkill /T` on Windows, where an
+npm-installed CLI is a `.cmd` shim). The whole request goes on stdin as one text: the system prompt, the host's
+tools (name, description, JSON Schema) with the instruction to write a call as `<tool_call name="…">{…}</tool_call>`,
+a schema instruction when one is asked for, and the transcript of §5.4's Claude prompt. A call is read back by the
+same reader as the Claude driver's written calls (only offered names; only closing tags after a call), so a
+headless CLI does deliver `tools`; a schema reply must parse as JSON (a code fence is taken off) or the call
+fails with 502. A model name passes only if it is letters, digits and `._:-` (it reaches `cmd.exe` on Windows).
+Neither CLI's own error text reaches a reply (it can quote the prompt): only its kind (quota 429, not signed
+in, billing, upstream).
+
+- **Codex** (verified against codex-cli 0.160.1): `codex exec --json --ephemeral --skip-git-repo-check
+  --ignore-user-config --ignore-rules -s read-only -C work -c approval_policy="never" -c web_search="disabled"`,
+  every tool feature on by default switched off with `-c features.<name>=false` (shell, unified exec, apps,
+  browser, computer use, hooks, plugins, image generation, multi-agent, view image, goals, code-mode host,
+  collaboration modes, sleep, tool suggestions; measured: a model asked to run `ls /` answers that it has no
+  shell), `--output-schema` for a schema, `-` for stdin. The environment loses every `OPENAI_`, `AZURE_OPENAI_`
+  and `CODEX_` name but `CODEX_HOME` (the sign-in). **Billing lock**: `codex login status` in that environment
+  must say "Logged in using ChatGPT" before each run; an API-key login is `liteaicli_api_billing`. The reply is
+  the last `agent_message`; usage from `turn.completed` (input includes cached, output includes reasoning). It
+  streams no text deltas, so a stream is buffered. Live (2026-12-01, `gpt-5.6-luna`): plain, tool call, schema and
+  stream each in about 4 s; Codex's own instructions cost about 8.7k prompt tokens per call.
+- **Gemini CLI** (read from @google/gemini-cli 0.71.1; fake CLI only): `gemini -p " " -o stream-json -m <model>
+  --approval-mode default -e none --skip-trust`, the prompt on stdin. A system settings file per run, named by
+  `GEMINI_CLI_SYSTEM_SETTINGS_PATH` (the layer that overrides every other): no built-in tool (`tools.core` names
+  none), no tool discovery, MCP server, hook, skill, extension or sub-agent, and `security.auth.enforcedType`
+  "oauth-personal" — **the billing lock**: the CLI itself refuses any sign-in but Google's. The environment loses
+  every `GEMINI_`, `GOOGLE_` and `CLOUDSDK_` name but `GEMINI_CLI_HOME`. A run that reports a `tool_use` is refused.
+  Text streams as `message` deltas; usage from the `result` event's `stats`.
 
 ### 5.5 Limits and the local log
 
@@ -1286,6 +1314,21 @@ Codex, re-run every check); lite-aicli itself is unchanged, host A pins the v0.2
 - **Found on the way**: the OpenAI SDK under a host's provider retries a 503 / 429 twice by default, so an offline
   answer reaches the user 1–3 s late (left); a host whose roles reach the facade under another URL shape loses its
   offline pre-check (host A's note).
+
+**A5 record (2026-12-01).** Codex and Gemini CLI drivers for host A's client edition (owner: Claude, ChatGPT through
+Codex and Gemini, chosen on a settings page; Gemini through its CLI with a warning). Terms read again (§3). The
+Claude driver's transcript and written-call reader became shared (`transcript`, `read_back_written_calls` with a
+name resolver); the risk notice is version 2 (Codex, Gemini CLI and Google's terms), so it is accepted again.
+`doctor` checks each headless CLI on PATH and its sign-in (Codex: `codex login status`; Gemini: the sign-in its
+settings name, plus a warning about Google's terms). Tested with a fake CLI process for both (22 tests, each
+seen failing by breaking its line); Codex accepted live on the owner's ChatGPT plan.
+Close-out: `/simplify` moved the shared transcript and written-call reader to `drivers/transcript.py`, the
+token count and OpenAI usage shape to `drivers/wire.py`, gave the headless CLIs one base (environment scrub,
+`NO_COLOR`), one binary lookup the doctor shares, their own doctor checks and one registry (`HEADLESS_CLIS`); its
+suggestion to cache `codex login status` was rejected (the billing lock holds for every run). Codex review: a
+prompt write that outlived the deadline escaped as a bare `TimeoutError` (fixed: 504 `liteaicli_timeout`); a whole
+Gemini message after its deltas would repeat the text (0.71.1 sends only deltas; handled anyway: a whole
+message is the reply only when no delta came).
 
 ## 15. Open questions
 

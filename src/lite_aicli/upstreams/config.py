@@ -10,7 +10,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import SplitResult, urlsplit
 
 from lite_aicli.protocol import MAX_CONCURRENCY, MAX_LABEL, MAX_MODELS, MAX_UPSTREAMS, label_ok
@@ -21,6 +21,8 @@ _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _TOP_KEYS = {"upstreams", "limits", "log_bodies", "hub", "token_file"}
 _COMMON_KEYS = {"kind", "models", "max_concurrency", "timeout_s"}
 _CLI_KEYS = _COMMON_KEYS | {"driver"}
+CliDriver = Literal["claude", "codex", "gemini"]
+CLI_DRIVERS: tuple[CliDriver, ...] = get_args(CliDriver)
 _HTTP_KEYS = _COMMON_KEYS | {"base_url", "features", "api_key_env"}
 _LIMIT_KEYS = {"daily_requests", "daily_tokens", "max_reply_bytes"}
 
@@ -28,7 +30,7 @@ _LIMIT_KEYS = {"daily_requests", "daily_tokens", "max_reply_bytes"}
 @dataclass(frozen=True)
 class CliUpstreamConfig:
     name: str
-    driver: Literal["claude"]
+    driver: CliDriver
     models: tuple[str, ...]
     max_concurrency: int = 2
     timeout_s: float = 300.0
@@ -190,11 +192,13 @@ def _upstream(name: str, body: Any) -> CliUpstreamConfig | HttpUpstreamConfig:
         raise _fail(f"{prefix}.max_concurrency", f"must be an integer in 1..{MAX_CONCURRENCY}")
     timeout = _timeout(body.get("timeout_s", 300.0), f"{prefix}.timeout_s")
     if kind == "cli":
-        if body.get("driver") != "claude":
-            raise _fail(f"{prefix}.driver", "must be 'claude'")
+        driver = body.get("driver")
+        if driver not in CLI_DRIVERS:
+            names = ", ".join(f"'{d}'" for d in CLI_DRIVERS)
+            raise _fail(f"{prefix}.driver", f"must be one of {names}")
         return CliUpstreamConfig(
             name=name,
-            driver="claude",
+            driver=driver,
             models=models,
             max_concurrency=concurrency,
             timeout_s=timeout,

@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -163,7 +163,7 @@ def test_kind() -> None:
 def test_cli_rules() -> None:
     bad({"upstreams": {"x": {"kind": "cli", "models": ["m"]}}}, "upstreams.x.driver")
     bad(
-        {"upstreams": {"x": {"kind": "cli", "driver": "codex", "models": ["m"]}}},
+        {"upstreams": {"x": {"kind": "cli", "driver": "copilot", "models": ["m"]}}},
         "upstreams.x.driver",
     )
     for key, value in [
@@ -524,3 +524,10 @@ def test_the_hello_limits_refuse_at_load_with_a_config_error(tmp_path: Path) -> 
     with pytest.raises(ConfigError) as ei:
         load(path)
     assert ei.value.key == "upstreams.a.max_concurrency"
+
+
+@pytest.mark.parametrize("driver", ["claude", "codex", "gemini"])
+def test_each_cli_driver_is_accepted(driver: Literal["claude", "codex", "gemini"]) -> None:
+    cfg = parse({"upstreams": {"x": {"kind": "cli", "driver": driver, "models": ["m"]}}})
+
+    assert cfg.upstreams == (CliUpstreamConfig(name="x", driver=driver, models=("m",)),)

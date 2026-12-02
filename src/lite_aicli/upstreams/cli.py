@@ -19,6 +19,17 @@ if TYPE_CHECKING:
 _DONE = DATA + b" " + DONE + b"\n\n"
 
 
+def _build_driver(config: CliUpstreamConfig) -> Driver:
+    if config.driver == "claude":
+        return _build_claude_driver(config)
+    from lite_aicli.drivers.headless.clis import HEADLESS_CLIS
+    from lite_aicli.drivers.headless.driver import HeadlessDriver, HeadlessOptions
+
+    cli = HEADLESS_CLIS[config.driver]()
+    options = HeadlessOptions(max_concurrency=config.max_concurrency, timeout_s=config.timeout_s)
+    return HeadlessDriver(cli, options=options)
+
+
 def _build_claude_driver(config: CliUpstreamConfig) -> Driver:
     # Imported here only: the SDK must not load until a Claude upstream is built.
     try:
@@ -87,7 +98,7 @@ class CliUpstream:
         self.models = config.models
         self.max_concurrency = config.max_concurrency
         self.trust_reported_usage = True  # the driver reports the CLI's own count
-        self._driver = driver if driver is not None else _build_claude_driver(config)
+        self._driver = driver if driver is not None else _build_driver(config)
         self.features = self._driver.features
 
     def _headers(self, content_type: str, parsed: Mapping[str, Any]) -> dict[str, str]:

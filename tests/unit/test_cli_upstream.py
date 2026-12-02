@@ -6,7 +6,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator, Mapping
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from claude_agent_sdk import TextBlock
@@ -477,3 +477,14 @@ async def test_the_final_result_overwrites_the_partial_usage() -> None:
     assert reply.usage is not None
     await drain(reply)
     assert reply.usage() == ReportedUsage(42, final=True)
+
+
+@pytest.mark.parametrize("driver", ["codex", "gemini"])
+def test_a_headless_driver_is_built_for_its_name(driver: Literal["codex", "gemini"]) -> None:
+    from lite_aicli.drivers.headless.driver import HeadlessDriver
+
+    up = CliUpstream(CliUpstreamConfig(name="x", driver=driver, models=("m",), timeout_s=9.0))
+
+    assert isinstance(up._driver, HeadlessDriver)
+    assert up._driver.name == driver
+    assert up.features == frozenset({"tools", "structured", "stream"})

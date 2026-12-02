@@ -13,4 +13,4 @@ PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
 
 def test_the_version_is_0_2_0_everywhere() -> None:
     declared = tomllib.loads(PYPROJECT.read_text())["project"]["version"]
-    assert (lite_aicli.__version__, version("lite-aicli"), declared) == ("0.2.1",) * 3
+    assert (lite_aicli.__version__, version("lite-aicli"), declared) == ("0.3.0",) * 3

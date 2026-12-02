@@ -8,11 +8,11 @@ parse -> prompt -> one SDK run -> reply. Written calls (a model that writes the 
 import contextlib
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import Any
 
 from lite_aicli.drivers.base import DriverError, StreamUsage
-from lite_aicli.drivers.claude.prompt import only_closing_tags, to_sdk_prompt, written_calls
+from lite_aicli.drivers.claude.prompt import read_back_written_calls, to_sdk_prompt
 from lite_aicli.drivers.claude.runner import (
     ClaudeRunner,
     RunResult,
@@ -23,7 +23,6 @@ from lite_aicli.drivers.claude.runner import (
 from lite_aicli.drivers.wire import (
     ChatRequest,
     ToolCall,
-    ToolSpec,
     chunk,
     compact_json,
     completion,
@@ -32,6 +31,7 @@ from lite_aicli.drivers.wire import (
     tool_calls_wire,
     usage_chunk,
 )
+from lite_aicli.drivers.wire import openai_usage as wire_usage
 
 FINISH_REASONS = {
     "end_turn": "stop",
@@ -49,35 +49,7 @@ def openai_usage(raw: Mapping[str, Any]) -> dict[str, int]:
         token_count(raw.get(key))
         for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     )
-    completion_tokens = token_count(raw.get("output_tokens"))
-    return {
-        "prompt_tokens": prompt,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt + completion_tokens,
-    }
-
-
-def read_back_written_calls(
-    text: str, offered: Sequence[ToolSpec], new_id: Callable[[], str]
-) -> tuple[str, tuple[ToolCall, ...]]:
-    """(content, calls) when `text` ends with calls to offered tools only, else (text, ()).
-
-    Text before the first call is kept as content. After each call only whitespace and closing
-    tags may follow: markup that is quoted or declined in prose stays text.
-    """
-    names = {t.name for t in offered}
-    written = written_calls(text)
-    if not written:
-        return text, ()
-    calls: list[ToolCall] = []
-    for call, after in zip(written, [*(w.start for w in written[1:]), len(text)], strict=True):
-        name = host_tool_name(call.name, names)
-        if name is None or call.args is None:
-            return text, ()  # one bad tag keeps the whole reply as text
-        if after < call.end or not only_closing_tags(text, call.end, after):
-            return text, ()  # something other than closing tags follows the call
-        calls.append(ToolCall(f"call_{new_id()}", name, call.args))
-    return text[: written[0].start].strip(), tuple(calls)
+    return wire_usage(prompt, raw.get("output_tokens"))
 
 
 class ClaudeDriver:
@@ -125,7 +97,9 @@ class ClaudeDriver:
             text = run.text
         calls = run.tool_calls
         if not calls and run.structured is None and parsed.tools:
-            text, calls = read_back_written_calls(text, parsed.tools, self._new_id)
+            text, calls = read_back_written_calls(
+                text, parsed.tools, self._new_id, resolve=host_tool_name
+            )
         if calls:
             return text, calls, "tool_calls"
         if run.stop_reason == "tool_deferred":

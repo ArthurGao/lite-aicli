@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -484,3 +485,116 @@ def test_the_notice_fails_until_accepted(tmp_path: Path) -> None:
     assert checks["risk notice"] == Check(
         "risk notice", "fail", "not accepted: run `liteaicli accept-risk`"
     )
+
+
+# ---- headless drivers (A5) ----------------------------------------------------------------------
+
+
+def headless_toml(driver: str) -> str:
+    return f'[upstreams.{driver}]\nkind = "cli"\ndriver = "{driver}"\nmodels = ["m"]\n'
+
+
+def run_headless(tmp_path: Path, driver: str, environ: dict[str, str]) -> dict[str, Check]:
+    cfg = write_config(tmp_path, headless_toml(driver) + "[limits]\ndaily_requests = 1\n")
+    state = state_dir(tmp_path)
+    notice.accept(state, at(29).date())
+    return by_name(run_checks(cfg, environ=environ, state_dir=state))
+
+
+@pytest.fixture
+def on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: f"/bin/{name}")
+
+
+def test_codex_signed_in_to_chatgpt_is_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    runs = Runs("Logged in using ChatGPT\n")
+    monkeypatch.setattr(subprocess, "run", runs)
+
+    checks = run_headless(tmp_path, "codex", {"OPENAI_API_KEY": "sk-x", "PATH": "/bin"})
+
+    assert checks["codex: codex CLI"] == Check("codex: codex CLI", "ok", "/bin/codex")
+    assert checks["codex: codex login"] == Check(
+        "codex: codex login", "ok", "signed in with ChatGPT"
+    )
+    [(args, kwargs)] = runs.calls
+    assert args == ["/bin/codex", "login", "status"]
+    assert "OPENAI_API_KEY" not in kwargs["env"]  # the same environment the driver's child gets
+
+
+def test_codex_with_an_api_key_login_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    monkeypatch.setattr(subprocess, "run", Runs("Logged in using an API key - sk-***\n"))
+
+    check = run_headless(tmp_path, "codex", {})["codex: codex login"]
+
+    assert (check.status, check.detail) == (
+        "warn",
+        "this login bills per token; the driver will refuse it",
+    )
+
+
+def test_codex_not_signed_in_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: None
+) -> None:
+    monkeypatch.setattr(subprocess, "run", Runs("Not logged in\n"))
+
+    check = run_headless(tmp_path, "codex", {})["codex: codex login"]
+
+    assert (check.status, check.detail) == ("fail", "not signed in: run `codex login`")
+
+
+def test_a_headless_cli_not_on_path_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: None)
+
+    checks = run_headless(tmp_path, "gemini", {})
+
+    assert checks["gemini: gemini CLI"] == Check(
+        "gemini: gemini CLI", "fail", "not found on PATH: install it and sign in"
+    )
+    assert "gemini: gemini login" not in checks
+
+
+def test_gemini_signed_in_with_google_is_ok_and_the_terms_always_warn(
+    tmp_path: Path, on_path: None
+) -> None:
+    home = tmp_path / "ghome"
+    (home / ".gemini").mkdir(parents=True)
+    (home / ".gemini" / "settings.json").write_text(
+        json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}})
+    )
+
+    checks = run_headless(tmp_path, "gemini", {"GEMINI_CLI_HOME": str(home)})
+
+    assert checks["gemini: gemini login"] == Check(
+        "gemini: gemini login", "ok", "signed in with Google"
+    )
+    terms = checks["gemini: Google terms"]
+    assert terms.status == "warn" and "suspended" in terms.detail
+
+
+def test_gemini_with_another_sign_in_warns_and_never_shows_more(
+    tmp_path: Path, on_path: None
+) -> None:
+    home = tmp_path / "ghome"
+    (home / ".gemini").mkdir(parents=True)
+    (home / ".gemini" / "settings.json").write_text(
+        json.dumps({"security": {"auth": {"selectedType": "gemini-api-key"}}, "apiKey": "secret"})
+    )
+
+    check = run_headless(tmp_path, "gemini", {"GEMINI_CLI_HOME": str(home)})["gemini: gemini login"]
+
+    assert (check.status, check.detail) == (
+        "warn", "signed in with gemini-api-key; the driver allows only the Google sign-in"
+    )  # fmt: skip
+
+
+def test_gemini_with_no_settings_fails(tmp_path: Path, on_path: None) -> None:
+    checks = run_headless(tmp_path, "gemini", {"GEMINI_CLI_HOME": str(tmp_path / "none")})
+
+    check = checks["gemini: gemini login"]
+    assert (check.status, check.detail) == (
+        "fail", "not signed in: run `gemini` and choose Sign in with Google"
+    )  # fmt: skip
