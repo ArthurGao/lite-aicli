@@ -68,6 +68,7 @@ from claude_agent_sdk.types import HookCallback, HookContext, HookInput, SyncHoo
 from lite_aicli.drivers.base import DriverError
 from lite_aicli.drivers.claude.prompt import SdkPrompt
 from lite_aicli.drivers.wire import ToolCall, ToolSpec
+from lite_aicli.drivers.wire import token_count as token_count
 
 # Never in the CLI's environment (design §5.4): the CLI reads billing, endpoint, provider,
 # plugin, settings and OAuth configuration from many variables, and keeps adding names, so the
@@ -466,16 +467,6 @@ _USAGE_KEYS = (
     "cache_read_input_tokens",
     "output_tokens",
 )
-
-
-def token_count(value: object) -> int:
-    """A count from an event, or 0 for anything that is not one (a float with an integral value
-    counts; a bool, a negative number, NaN or infinity does not)."""
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return 0
-    return max(value, 0)
 
 
 def _text_delta(event: dict[str, Any]) -> TextDelta | None:

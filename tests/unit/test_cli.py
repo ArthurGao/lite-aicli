@@ -271,7 +271,7 @@ def test_accept_risk_prints_the_notice_and_records_acceptance(unaccepted: Path) 
     assert result.stdout == (
         f"{notice.NOTICE}\naccepted: recorded in {state / 'accepted-notice'}\n"
     )
-    assert (state / "accepted-notice").read_text() == "version 1\naccepted 2026-11-29\n"
+    assert (state / "accepted-notice").read_text() == "version 2\naccepted 2026-11-29\n"
 
 
 def test_serve_before_acceptance_prints_the_notice_and_exits_2(

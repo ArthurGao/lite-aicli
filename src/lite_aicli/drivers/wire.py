@@ -357,6 +357,22 @@ def chunk(
     }
 
 
+def token_count(value: object) -> int:
+    """A count from an event, or 0 for anything that is not one (a float with an integral value
+    counts; a bool, a negative number, NaN or infinity does not)."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
+
+
+def openai_usage(prompt: object, completion: object) -> dict[str, int]:
+    """OpenAI's usage object from two counts as an event reported them (see `token_count`)."""
+    p, c = token_count(prompt), token_count(completion)
+    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+
 def usage_chunk(*, id: str, created: int, model: str, usage: Mapping[str, int]) -> dict[str, Any]:
     return {
         "id": id,

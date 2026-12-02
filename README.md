@@ -31,7 +31,9 @@ are built and tested on fakes, end to end (stages L0–L2, A0–A3). See `docs/l
 | Channel | Route | Checked |
 | --- | --- | --- |
 | Claude subscription | official Claude Agent SDK → your `claude` binary | 2026-11-29 |
-| ChatGPT (Codex), Gemini CLI, GitHub Copilot | not built (design §5.4, §9) | 2026-11-29 |
+| ChatGPT (Codex) | `driver = "codex"`: the unmodified `codex exec` on your ChatGPT sign-in; no statement permits or forbids it (grey area) | 2026-12-01 |
+| Gemini CLI | `driver = "gemini"`: the unmodified `gemini -p` on your Google sign-in. **Google's terms call this a violation and accounts have been suspended for it** | 2026-12-01 |
+| GitHub Copilot | not built (design §9) | 2026-11-29 |
 
 ## Install and use
 

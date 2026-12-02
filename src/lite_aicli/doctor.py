@@ -106,7 +106,22 @@ def _label(value: object) -> str:
     return value if isinstance(value, str) and _LABEL.fullmatch(value) else "?"
 
 
+def _headless_checks(up: CliUpstreamConfig, environ: Mapping[str, str]) -> list[Check]:
+    """Codex / Gemini CLI: the binary the driver would run, then the CLI's own checks."""
+    from lite_aicli.drivers.headless.clis import HEADLESS_CLIS
+    from lite_aicli.drivers.headless.driver import find_binary
+
+    cli_name = f"{up.name}: {up.driver} CLI"
+    found = find_binary(up.driver, environ.get("PATH"))
+    if found is None:
+        return [Check(cli_name, "fail", "not found on PATH: install it and sign in")]
+    checks = HEADLESS_CLIS[up.driver]().doctor_checks(found, environ)
+    return [Check(cli_name, "ok", found), *(Check(f"{up.name}: {w}", s, d) for w, s, d in checks)]
+
+
 def _cli_checks(up: CliUpstreamConfig, environ: Mapping[str, str]) -> list[Check]:
+    if up.driver != "claude":
+        return _headless_checks(up, environ)
     cli_name, login_name = f"{up.name}: claude CLI", f"{up.name}: claude login"
     try:
         cli = _cli_path()

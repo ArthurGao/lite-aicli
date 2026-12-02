@@ -29,7 +29,10 @@ layer, `Local`, `liteaicli serve` / `status` / `doctor` / `accept-risk`). **A0�
 the protocol, the connector (`liteaicli connect`) and the hub (connect endpoint, pairing tokens and
 `liteaicli hub token`, the OpenAI-compatible facade, `liteaicli hub serve`), end to end on fakes and loopback
 (design §14). **A4 done 2026-11-30**: host A mounts the hub and serves roles through the connector, accepted on
-the owner's machine. Next: A5 (Codex / Gemini / Copilot CLI drivers), A6 (several accounts in one host), then D0–D1.
+the owner's machine. **W1 and A5 done 2026-12-01: v0.3.0** — the user's side on Windows (CI on a Windows runner; the hub and
+the connector stay POSIX) and the headless drivers `codex` and `gemini` (design §5.4, §14 A5 record; Codex
+accepted live, Gemini on a fake CLI by the owner's choice). Next: A6 (several accounts in one host), then
+D0–D1 (Copilot).
 
 ## Rules
 
