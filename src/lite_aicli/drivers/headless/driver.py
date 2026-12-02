@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -126,6 +127,19 @@ def find_binary(name: str, path: str | None = None) -> str | None:
 class HeadlessOptions:
     max_concurrency: int = 2
     timeout_s: float = 300.0
+    runs_dir: Path | None = None  # None: `default_runs_dir()`
+
+
+def default_runs_dir() -> Path:
+    """Where runs live: a folder of this user's, never the shared temp folder, so a CLI that looks
+    upward from its directory for configuration (Gemini's `.env`) finds nothing of anyone else's."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    if not base.is_relative_to(Path.home()):  # a cache folder elsewhere is not known to be private
+        base = Path.home() / ".cache"
+    return base / "liteaicli" / "runs"
 
 
 class HeadlessDriver:
@@ -238,7 +252,8 @@ class HeadlessDriver:
             raise DriverError(400, "invalid_request_error", "model name has unsupported characters")
         binary = self._resolve_binary()
         async with self._slots:
-            run_dir = Path(await asyncio.to_thread(_make_run_dir, self.name))
+            runs = self._options.runs_dir or default_runs_dir()
+            run_dir = Path(await asyncio.to_thread(_make_run_dir, runs, self.name))
             try:
                 work = run_dir / "work"  # the CLI's working directory: empty
                 inv = self._cli.invocation(binary, parsed.model, run_dir, work, parsed.schema)
@@ -289,8 +304,16 @@ def _json_reply(name: str, text: str) -> str:
     return compact_json(value)
 
 
-def _make_run_dir(name: str) -> str:
-    run_dir = tempfile.mkdtemp(prefix=f"liteaicli-{name}-")
+def _make_run_dir(runs: Path, name: str) -> str:
+    runs.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        st = os.stat(runs, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise DriverError(
+                502, "liteaicli_upstream_error", f"{runs} is not a private folder of this user"
+            )
+        os.chmod(runs, 0o700)
+    run_dir = tempfile.mkdtemp(prefix=f"{name}-", dir=runs)
     os.mkdir(os.path.join(run_dir, "work"))
     return run_dir
 

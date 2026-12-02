@@ -11,11 +11,20 @@ from typing import Any
 import pytest
 
 from lite_aicli.drivers.base import DriverError, StreamUsage
+from lite_aicli.drivers.headless import driver as driver_module
 from lite_aicli.drivers.headless.codex import DISABLED_FEATURES, CodexCli
 from lite_aicli.drivers.headless.driver import HeadlessDriver, HeadlessOptions
 from lite_aicli.drivers.headless.gemini import SYSTEM_SETTINGS, GeminiCli
 
 FAKE = str(Path(__file__).resolve().parent.parent / "fake_headless.py")
+REAL_DEFAULT_RUNS_DIR = driver_module.default_runs_dir
+
+
+@pytest.fixture(autouse=True)
+def runs_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Runs go to the test's folder, never the user's real cache folder."""
+    monkeypatch.setattr(driver_module, "default_runs_dir", lambda: tmp_path / "runs-default")
+
 
 CODEX_OK = [
     {"type": "thread.started", "thread_id": "t"},
@@ -409,3 +418,38 @@ async def test_gemini_complete_message_alone_is_the_reply(fake: Fake) -> None:
     reply = await gemini().complete(request())
 
     assert reply["choices"][0]["message"]["content"] == "Hello"
+
+
+async def test_gemini_reads_no_dotenv_and_its_endpoints_cannot_be_filled_in(fake: Fake) -> None:
+    # Gemini CLI loads `.env` files from its directory upward and fills in only names that are not
+    # set (0.71.1): it searches none, and the names that pick a key, an endpoint or a project are
+    # set empty so no `.env` (not even the user's ~/.env) can supply them.
+    fake.plan(events=GEMINI_OK)
+
+    await gemini().complete(request())
+
+    [run] = fake.runs()
+    assert "--ignore-env" in run["argv"]
+    assert run["settings"]["advanced"]["ignoreLocalEnv"] is True
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL",
+                 "GOOGLE_VERTEX_BASE_URL", "GOOGLE_CLOUD_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI",
+                 "GOOGLE_APPLICATION_CREDENTIALS"):  # fmt: skip
+        assert run["env"][name] == "", name
+
+
+async def test_runs_live_in_a_private_folder_of_this_user(fake: Fake, tmp_path: Path) -> None:
+    # Not the shared temp folder: a CLI that looks upward for configuration (Gemini's `.env`)
+    # must find nothing another user could have put there.
+    fake.plan(events=CODEX_OK)
+    runs = tmp_path / "runs"
+
+    await codex(runs_dir=runs).complete(request())
+
+    run_dir = Path(fake.runs()[-1]["cwd"]).parent
+    assert run_dir.parent == runs
+    if os.name != "nt":
+        assert (runs.stat().st_mode & 0o777) == 0o700
+
+
+def test_the_default_runs_folder_is_under_the_users_home() -> None:
+    assert REAL_DEFAULT_RUNS_DIR().is_relative_to(Path.home())

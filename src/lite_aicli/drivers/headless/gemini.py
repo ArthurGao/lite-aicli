@@ -35,6 +35,15 @@ from lite_aicli.drivers.headless.process import Exit
 from lite_aicli.drivers.wire import openai_usage
 
 SETTINGS_FILE = "system-settings.json"
+# Gemini CLI fills in from a `.env` only names that are not set (0.71.1, loadEnvironment) and
+# still reads ~/.env with --ignore-env. These pick a key, an endpoint, a project or Vertex: they are
+# set empty, so no `.env` can supply them.
+BLANKED_ENV = (
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_GCA", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_MODEL",
+    "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+)  # fmt: skip
 NO_TOOL = "liteaicli_no_tool"  # an allowlist entry that names no real tool
 # Overrides every user and workspace setting for the run (see the module docstring).
 SYSTEM_SETTINGS: dict[str, Any] = {
@@ -48,6 +57,7 @@ SYSTEM_SETTINGS: dict[str, Any] = {
               "skills": {"enabled": False}},
     "general": {"checkpointing": {"enabled": False}},
     "context": {"fileName": "LITEAICLI_NO_CONTEXT.md"},
+    "advanced": {"ignoreLocalEnv": True},  # no `.env` search (see BLANKED_ENV for ~/.env)
     "security": {"auth": {"enforcedType": "oauth-personal"}},
 }  # fmt: skip
 _SETTINGS_TEXT = json.dumps(SYSTEM_SETTINGS)
@@ -72,9 +82,9 @@ class GeminiCli(CliBase):
     ) -> Invocation:
         argv = [
             *binary, "-p", " ", "-o", "stream-json", "-m", model,
-            "--approval-mode", "default", "-e", "none", "--skip-trust",
+            "--approval-mode", "default", "-e", "none", "--skip-trust", "--ignore-env",
         ]  # fmt: skip
-        env = self.child_env()
+        env = self.child_env() | dict.fromkeys(BLANKED_ENV, "")
         env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] = str(run_dir / SETTINGS_FILE)
         return Invocation(argv, env, {SETTINGS_FILE: _SETTINGS_TEXT})
 
