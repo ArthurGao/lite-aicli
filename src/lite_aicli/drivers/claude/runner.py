@@ -164,11 +164,11 @@ class ScrubbedEnvTransport(SubprocessCLITransport):
         # read from os.environ here, so a scrubbed name arriving only through options.env would
         # pass. The runner never sets options.env: anything that does is a programming error.
         _refuse_scrubbed_options_env(self._options)
+        if not ENV_PREFIX:  # Windows: the spawn itself drops the names (connect)
+            return super()._build_command()
         present = sorted(
             n for n in os.environ if _scrubbed(n) and n not in SCRUBBED_ENV and "=" not in n
         )
-        if not ENV_PREFIX:
-            return super()._build_command()
         unset = [arg for name in (*SCRUBBED_ENV, *present) for arg in ("-u", name)]
         return ["/usr/bin/env", *unset, *super()._build_command()]
 

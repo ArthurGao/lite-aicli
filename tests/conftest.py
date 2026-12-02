@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import zlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -76,5 +77,6 @@ def pytest_make_parametrize_id(config: pytest.Config, val: object, argname: str)
     Windows environment variable holds at most 32767 characters."""
     text = val.decode("latin-1") if isinstance(val, bytes) else val
     if isinstance(text, str) and len(text) > 40:
-        return f"{argname}-{len(text)}chars-{abs(hash(text)) % 10_000:04d}"
+        # crc32, not hash(): the same id on every run (--lf, ids in CI logs)
+        return f"{argname}-{len(text)}chars-{zlib.crc32(text.encode()) % 10_000:04d}"
     return None

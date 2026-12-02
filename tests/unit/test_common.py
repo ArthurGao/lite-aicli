@@ -275,11 +275,12 @@ def _hold(path: Any, order: list[str]) -> None:
         order.append("second")
 
 
+@pytest.mark.posix  # file modes
 def test_private_file_mode_on_posix(tmp_path: Any) -> None:
     import os
     import stat
 
-    from lite_aicli.common import WINDOWS, restrict_to_owner
+    from lite_aicli.common import restrict_to_owner
 
     path = tmp_path / "f"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
@@ -287,5 +288,36 @@ def test_private_file_mode_on_posix(tmp_path: Any) -> None:
         restrict_to_owner(fd)
     finally:
         os.close(fd)
-    if not WINDOWS:
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_windows_lock_waits_on_contention_but_not_on_a_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # msvcrt.locking(LK_LOCK) raises after about 10 s of contention (EDEADLOCK or EACCES): wait on;
+    # any other error (a bad descriptor) is raised, never retried forever.
+    import errno
+    import os
+    import sys
+    import types
+
+    attempts: list[int] = []
+    outcomes = [errno.EDEADLK, errno.EACCES, None]
+
+    def locking(fd: int, mode: int, nbytes: int) -> None:
+        attempts.append(fd)
+        code = outcomes.pop(0)
+        if code is not None:
+            raise OSError(code, "locked")
+
+    fake = types.SimpleNamespace(locking=locking, LK_LOCK=1, LK_UNLCK=0)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(common, "WINDOWS", True)
+    monkeypatch.setattr(os, "lseek", lambda fd, pos, how: 0)
+
+    common.lock_fd(7)
+    assert len(attempts) == 3
+
+    outcomes[:] = [errno.EBADF]
+    with pytest.raises(OSError):
+        common.lock_fd(7)

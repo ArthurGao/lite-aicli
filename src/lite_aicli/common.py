@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -150,9 +151,12 @@ def add_filter_once(logger: logging.Logger, log_filter: logging.Filter) -> None:
 WINDOWS = os.name == "nt"
 O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
+O_BINARY: int = getattr(os, "O_BINARY", 0)  # Windows: no newline translation
 # msvcrt locks a byte range, and a locked range cannot be read through another handle: lock one
 # byte far past any content, so readers of the file itself are never blocked.
 _WIN_LOCK_OFFSET = 0x7FFFFFFF
+# What msvcrt.locking raises when another holder kept the byte past its own retries.
+_CONTENTION = frozenset({errno.EACCES, errno.EDEADLK, getattr(errno, "EDEADLOCK", errno.EDEADLK)})
 
 
 def restrict_to_owner(fd: int) -> None:
@@ -166,11 +170,6 @@ def open_to_others(mode: int) -> bool:
     return not WINDOWS and bool(stat.S_IMODE(mode) & 0o077)
 
 
-def owned_by_me(st: os.stat_result) -> bool:
-    """Whether this user owns the file (always on Windows, where st_uid means nothing)."""
-    return WINDOWS or st.st_uid == os.getuid()
-
-
 def lock_fd(fd: int, *, shared: bool = False) -> None:
     """Block until `fd` is locked (shared where the platform has it; exclusive on Windows)."""
     if WINDOWS:
@@ -181,8 +180,9 @@ def lock_fd(fd: int, *, shared: bool = False) -> None:
             try:
                 msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined, unused-ignore]
                 return
-            except OSError:
-                continue
+            except OSError as exc:
+                if exc.errno not in _CONTENTION:  # a real error (a bad descriptor): raise it
+                    raise
     import fcntl
 
     fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
@@ -203,7 +203,7 @@ def unlock_fd(fd: int) -> None:
 @contextlib.contextmanager
 def locked_file(path: Path, *, shared: bool = False) -> Iterator[int]:
     """`path` opened (created mode 600) and locked for the block; closed and unlocked after."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
     try:
         restrict_to_owner(fd)
         lock_fd(fd, shared=shared)

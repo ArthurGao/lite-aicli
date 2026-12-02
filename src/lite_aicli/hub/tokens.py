@@ -35,6 +35,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from lite_aicli.common import locked_file
 from lite_aicli.protocol import ACCOUNT, no_duplicates  # ACCOUNT: the one account-name rule
 
 _log = logging.getLogger(__name__)
@@ -404,18 +405,8 @@ class FileTokenStore(_BaseStore):
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        import fcntl  # the hub runs on POSIX only (design §15); importable elsewhere
-
-        fd = os.open(self._lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        with locked_file(self._lock):
+            yield
 
     def _write(self, records: _Records) -> None:
         payload = {

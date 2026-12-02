@@ -13,7 +13,7 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from lite_aicli.common import WINDOWS, lock_fd, locked_file, restrict_to_owner
+from lite_aicli.common import O_BINARY, WINDOWS, lock_fd, locked_file, restrict_to_owner
 from lite_aicli.upstreams.usage import ensure_private_dir
 
 _FILE = "log.jsonl"
@@ -67,7 +67,7 @@ class UsageLog:
             if path.exists() and path.stat().st_size > self._max_bytes:
                 with contextlib.suppress(PermissionError):
                     os.replace(path, path.with_name(_FILE + ".1"))
-            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_BINARY
             fd = os.open(path, flags, 0o600)
             try:
                 data = memoryview(line.encode("utf-8"))

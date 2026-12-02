@@ -160,7 +160,7 @@ def read_token(config: Config, environ: Mapping[str, str]) -> str:
         ) from None
     try:
         mode = stat.S_IMODE(os.fstat(fd).st_mode)
-        if open_to_others(mode):
+        if open_to_others(mode):  # (S_IMODE again inside: harmless, and the message needs it)
             raise ConfigError(
                 f"token_file {path} must have mode 600 (it has {mode:o})", key="token_file"
             )
